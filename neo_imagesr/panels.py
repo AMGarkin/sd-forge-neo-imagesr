@@ -1,0 +1,394 @@
+import logging
+import secrets
+from pathlib import Path
+
+import gradio as gr
+from modules import scripts, shared, ui_common
+from modules.ui_components import InputAccordion
+from PIL import Image, ImageOps
+
+from .color import METHODS, correct, method_name
+
+log = logging.getLogger("Neo ImageSR")
+
+
+DEFAULT_METHOD = "Wavelet"
+DEFAULT_STRENGTH = 50
+
+
+def color_strength(params, key):
+    """Preserve full-strength legacy PNG corrections and default new images to 50%."""
+    return int(params.get(key + " strength", 100 if key in params else DEFAULT_STRENGTH))
+
+
+def panel_controls(model_label, vae_label, get_choices, *, kandinsky, extras=False):
+    """Arrange sizing and color controls side by side, with hardware settings below."""
+    models, vaes = get_choices()
+    with gr.Row():
+        model = gr.Dropdown(label=model_label, **models)
+        refresh = ui_common.ToolButton(value=ui_common.refresh_symbol, tooltip="Refresh models and VAEs")
+
+    with gr.Row():
+        with gr.Column(min_width=260):
+            scale = gr.Radio(["1", "2", "4", "Custom"], value="2", label="Scale")
+            with gr.Row(visible=False) as dimensions:
+                width = gr.Number(value=0, precision=0, minimum=0, min_width=112, label="Width (0 = auto)")
+                height = gr.Number(value=0, precision=0, minimum=0, min_width=112, label="Height (0 = auto)")
+            scale.change(lambda v: gr.update(visible=v == "Custom"), inputs=scale, outputs=dimensions, queue=False)
+            if kandinsky:
+                detail = gr.Slider(0, 8, value=2, step=1, label="Creativity")
+            else:
+                detail = gr.Number(
+                    value=-1,
+                    precision=0,
+                    minimum=-1,
+                    label="Seed (-1 = random)" if extras else "Seed (-1 = generation seed)",
+                )
+        with gr.Column(min_width=230):
+            method = gr.Dropdown(choices=list(METHODS), value=DEFAULT_METHOD, label="Color Correction Method")
+            strength = gr.Slider(0, 100, value=DEFAULT_STRENGTH, step=1, label="Color Correction Strength (%)")
+            method.change(lambda v: gr.update(interactive=v != "None"), inputs=method, outputs=strength, queue=False)
+
+    kernels = None
+    with gr.Accordion("VAE and kernels" if kandinsky else "VAE", open=not vaes["value"]), gr.Row():
+        vae = gr.Dropdown(label=vae_label, **vaes)
+        if kandinsky:
+            kernels = gr.Radio(["Auto", "PyTorch", "Triton"], value="Auto", label="Kernels")
+    refresh.click(
+        lambda m, v: tuple(gr.update(**opt) for opt in get_choices(m, v)),
+        inputs=[model, vae],
+        outputs=[model, vae],
+        queue=False,
+    )
+    keep = gr.Checkbox(True, label="Save Original Image")
+    return model, vae, scale, detail, width, height, kernels, method, keep, strength
+
+
+def is_imagesr(path):
+    """Identify Kandinsky ImageSR by its tensor names without loading any weights."""
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as state:
+            keys = set(state.keys())
+    except (OSError, SafetensorError):
+        log.warning("Cannot read ImageSR checkpoint header: %s", path)
+        return False
+    depth, projection = (47, "qkv") if "bridge.weight" in keys else (50, "to_query")
+    return {
+        "time_embed_table",
+        "visual_embeddings.in_layer.weight",
+        "out_layer.out_layer.weight",
+        f"visual_transformer_blocks.{depth - 1}.self_attention.{projection}.weight",
+    } <= keys
+
+
+def imagesr_models():
+    """Find ImageSR checkpoints for both panel visibility and model selection."""
+    root = Path(shared.models_path) / "Stable-diffusion"
+    return {
+        p.relative_to(root).as_posix(): p
+        for p in sorted(root.rglob("*.safetensors"))
+        if (
+            "imagesr" in "".join(c for c in p.stem.lower() if c.isalnum())
+            or "kandinskysr" in [part.lower() for part in p.parts]
+        )
+        and is_imagesr(p)
+    }
+
+
+def choices():
+    """Collect ImageSR checkpoints and VAE paths keyed by their dropdown labels."""
+    from modules.sd_vae import vae_dict
+
+    vaes = dict(vae_dict)
+    default = Path(shared.models_path) / "VAE" / "ae.safetensors"
+    if default.is_file():
+        vaes.setdefault(default.name, default)
+    return imagesr_models(), vaes
+
+
+def defaults(current=None, current_vae=None):
+    """Keep valid selections and prefer Flash INT8 and FLUX.1 on first use."""
+    if current is not None or current_vae is not None:
+        from modules.sd_vae import refresh_vae_list
+
+        refresh_vae_list()
+    models, vaes = choices()
+    preferred = next((k for k in models if "flash" in k.lower() and "int8" in k.lower()), next(iter(models), None))
+    ae = next((k for k, v in vaes.items() if Path(v).name.lower() == "ae.safetensors"), None)
+    preferred = current if current in models else preferred
+    ae = current_vae if current_vae in vaes else ae
+    return {"choices": list(models), "value": preferred}, {"choices": list(vaes), "value": ae}
+
+
+def target_size(size, scale, width, height):
+    """Choose the smallest native pass covering the requested output dimensions."""
+    w, h = size
+    if scale != "Custom":
+        factor = int(scale)
+        return factor, (w * factor, h * factor)
+    width, height = int(width), int(height)
+    if min(width, height) < 0 or not (width or height):
+        raise ValueError("Set at least one positive output dimension.")
+    width = width or max(1, round(height * w / h))
+    height = height or max(1, round(width * h / w))
+    for factor in (1, 2, 4):
+        if width <= w * factor and height <= h * factor:
+            return factor, (width, height)
+    raise ValueError("Custom dimensions cannot exceed 4x the input on either axis.")
+
+
+class Cancelled(Exception):
+    pass
+
+
+def check():
+    """Stop inference when Forge receives a skip or interrupt request."""
+    if shared.state.interrupted or shared.state.skipped:
+        raise Cancelled()
+
+
+def progress(i, total):
+    """Report completed tiles to the active Forge job."""
+    shared.state.textinfo = f"Kandinsky ImageSR — {i}/{total}"
+    shared.state.sampling_steps = total
+    shared.state.sampling_step = i
+
+
+class NeoImageSR(scripts.Script):
+    suffix = "-imagesr"
+
+    def title(self):
+        """Return the extension panel title."""
+        return "Kandinsky ImageSR"
+
+    def show(self, is_img2img):
+        """Show the panel in either generation tab only when ImageSR weights exist."""
+        return scripts.AlwaysVisible if imagesr_models() else None
+
+    def ui(self, *args, **kwargs):
+        """Build the controls and register their PNG metadata mappings."""
+        with InputAccordion(False, label=self.title()) as enabled:
+            model, vae, scale, creativity, width, height, kernels, cc, keep, strength = panel_controls(
+                "Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults, kandinsky=True
+            )
+        self.infotext_fields = [
+            (enabled, lambda d: "ImageSR model" in d),
+            (model, "ImageSR model"),
+            (vae, "ImageSR VAE"),
+            (scale, lambda d: str(d.get("ImageSR scale", 2))),
+            (width, "ImageSR width"),
+            (height, "ImageSR height"),
+            (kernels, "ImageSR kernels"),
+            (creativity, "ImageSR creativity"),
+            (cc, lambda d: method_name(d.get("ImageSR color", DEFAULT_METHOD))),
+            (strength, lambda d: color_strength(d, "ImageSR color")),
+        ]
+        return [enabled, model, vae, scale, creativity, width, height, kernels, cc, keep, strength]
+
+    def postprocess_image_after_composite(
+        self, p, pp, enabled, model, vae, scale, creativity, width, height, kernels, cc, keep, strength=100
+    ):
+        """Upscale the composited image and either replace it or queue a second result."""
+        if not enabled:
+            return
+        from backend import memory_management as mm
+
+        from neo_imagesr.engine import upscale
+
+        state = shared.state
+        old = state.textinfo, state.sampling_steps, state.sampling_step
+        try:
+            check()
+            models, vaes = choices()
+            if model not in models or vae not in vaes:
+                raise ValueError("Select an ImageSR checkpoint and FLUX.1 ae.safetensors, then retry.")
+            device = mm.get_torch_device()
+            if device.type != "cuda":
+                raise ValueError("This ImageSR backend requires CUDA.")
+            factor, size = target_size(pp.image.size, scale, width, height)
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            result = upscale(
+                pp.image, models[model], vaes[vae], factor, int(creativity), device, check, progress, kernels
+            )
+            if size != result.size:
+                result = ImageOps.fit(result, size, method=Image.Resampling.LANCZOS)
+            check()
+            params = {
+                "ImageSR model": model,
+                "ImageSR VAE": vae,
+                "ImageSR scale": scale,
+                "ImageSR width": int(width),
+                "ImageSR height": int(height),
+                "ImageSR kernels": kernels,
+                "ImageSR creativity": int(creativity),
+                "ImageSR color": method_name(cc),
+                "ImageSR color strength": int(strength),
+                "ImageSR output": f"{result.width}x{result.height}",
+            }
+            publish(p, pp, result, params, cc, strength, keep, "-imagesr")
+        except Cancelled:
+            return
+        except Exception as exc:
+            log.exception("ImageSR failed, keeping original")
+            gr.Warning(f"ImageSR: {exc}")
+        finally:
+            state.textinfo, state.sampling_steps, state.sampling_step = old
+            mm.soft_empty_cache()
+
+    def postprocess(self, p, processed, *args):
+        """Insert queued images and their metadata at matching gallery positions."""
+        extra = vars(p).pop("_neo" + self.suffix, [])
+        if extra:
+            processed.extra_images[:0] = [im for im, _ in extra]
+            first = len(processed.images)
+            processed.infotexts[first:first] = [info for _, info in extra]
+
+
+def publish(p, pp, result, params, cc, strength, keep, suffix):
+    """Apply optional color matching and publish the result with Forge metadata."""
+    from modules import images
+    from modules.processing import create_infotext
+
+    result = correct(pp.image, result, cc, strength)
+    if "A" in pp.image.getbands():
+        result.putalpha(pp.image.getchannel("A").resize(result.size))
+    if p is None:
+        # Extras owns file naming, batch iteration and gallery output.
+        if keep:
+            pp.extra_images.append(pp.create_copy(pp.image, nametags=["original"], disable_processing=True))
+        pp.image = result
+        pp.nametags.append(suffix.lstrip("-"))
+        pp.info.update(params)
+        return
+    i = pp.index % p.batch_size
+    info = pp.infotext or create_infotext(
+        p, p.prompts, p.seeds, p.subseeds, index=i, all_negative_prompts=p.negative_prompts
+    )
+    from modules.infotext_utils import quote
+
+    info += "".join(f", {key}: {quote(str(value))}" for key, value in params.items())
+    if not keep:
+        pp.image, pp.infotext, pp.suffix = result, info, suffix
+        return
+    if shared.opts.enable_pnginfo:
+        result.info["parameters"] = info
+    if p.save_samples():
+        images.save_image(
+            result,
+            p.outpath_samples,
+            "",
+            p.seeds[i],
+            p.prompts[i],
+            shared.opts.samples_format,
+            info=info,
+            p=p,
+            suffix=suffix,
+        )
+    vars(p).setdefault("_neo" + suffix, []).append((result, info))
+
+
+def seed_choices(model=None, vae=None):
+    """Preserve valid choices and prefer the six-block model and full VAE."""
+    from neo_imagesr.seed_models import discover
+
+    models, vaes = discover(shared.models_path)
+    if model not in models:
+        model = next((k for k, v in models.items() if v[1] == 6), next(iter(models), None))
+    if vae not in vaes:
+        vae = next((k for k in vaes if "distill" not in k.lower()), next(iter(vaes), None))
+    return {"choices": list(models), "value": model}, {"choices": list(vaes), "value": vae}
+
+
+class SeedVR2(NeoImageSR):
+    suffix = "-seedvr2"
+
+    def title(self):
+        """Return the standalone SeedVR2 panel label."""
+        return "SeedVR2"
+
+    def show(self, is_img2img):
+        """Show SeedVR2 only when a compatible transformer is present."""
+        from neo_imagesr.seed_models import discover
+
+        return scripts.AlwaysVisible if discover(shared.models_path)[0] else None
+
+    def ui(self, *args, **kwargs):
+        """Build independent SeedVR2 controls and PNG parameter bindings."""
+        with InputAccordion(False, label=self.title()) as enabled:
+            model, vae, scale, seed, width, height, _, cc, keep, strength = panel_controls(
+                "SeedVR2 model", "SeedVR2 VAE", seed_choices, kandinsky=False
+            )
+        self.infotext_fields = [
+            (enabled, lambda d: "SeedVR2 model" in d),
+            (model, "SeedVR2 model"),
+            (vae, "SeedVR2 VAE"),
+            (scale, lambda d: str(d.get("SeedVR2 scale", 2))),
+            (seed, "SeedVR2 seed"),
+            (width, "SeedVR2 width"),
+            (height, "SeedVR2 height"),
+            (cc, lambda d: method_name(d.get("SeedVR2 color", DEFAULT_METHOD))),
+            (strength, lambda d: color_strength(d, "SeedVR2 color")),
+        ]
+        return [enabled, model, vae, scale, seed, width, height, cc, keep, strength]
+
+    def postprocess_image_after_composite(
+        self, p, pp, enabled, model, vae, scale, seed, width, height, cc, keep, strength=100
+    ):
+        """Run the selected one-step SeedVR2 model on the complete generated image."""
+        if not enabled:
+            return
+        from backend import memory_management as mm
+
+        from neo_imagesr.seed import restore
+        from neo_imagesr.seed_models import discover
+
+        state = shared.state
+        old = state.textinfo, state.sampling_steps, state.sampling_step
+
+        def report(i, total):
+            """Expose model staging and decoding progress to Forge."""
+            state.textinfo = f"SeedVR2 - {i}/{total}"
+            state.sampling_steps, state.sampling_step = total, i
+
+        try:
+            check()
+            models, vaes = discover(shared.models_path)
+            if model not in models or vae not in vaes:
+                raise ValueError("Select a SeedVR2 transformer and a SeedVR2 VAE.")
+            if not (Path(__file__).resolve().parents[1] / "neo_imagesr/seed_runtime/pos_emb.pt").is_file():
+                raise RuntimeError("SeedVR2 runtime missing. Enable extension installers and restart Forge. Check the startup log.")
+            path, depth = models[model]
+            _, size = target_size(pp.image.size, scale, width, height)
+            if seed == -1:
+                seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
+            actual = int(seed)
+            device = mm.get_torch_device()
+            if device.type != "cuda":
+                raise ValueError("SeedVR2 requires CUDA.")
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            result = restore(pp.image, path, depth, vaes[vae], size, actual, device, check, report)
+            check()
+            params = {
+                "SeedVR2 model": model,
+                "SeedVR2 VAE": vae,
+                "SeedVR2 scale": scale,
+                "SeedVR2 seed": actual,
+                "SeedVR2 width": int(width),
+                "SeedVR2 height": int(height),
+                "SeedVR2 color": method_name(cc),
+                "SeedVR2 color strength": int(strength),
+                "SeedVR2 output": f"{result.width}x{result.height}",
+            }
+            publish(p, pp, result, params, cc, strength, keep, self.suffix)
+        except Cancelled:
+            return
+        except Exception as exc:
+            log.exception("SeedVR2 failed, keeping original")
+            gr.Warning(f"SeedVR2: {exc}")
+        finally:
+            state.textinfo, state.sampling_steps, state.sampling_step = old
+            mm.soft_empty_cache()
