@@ -4,7 +4,7 @@ The extension's original code is licensed under [AGPL-3.0-only](LICENSE). Third-
 
 ## Code included in this repository
 
-The ImageSR implementation includes adaptations of Kandinsky Lab's [Kandinsky ImageSR](https://github.com/kandinskylab/kandinsky-image-sr/tree/f8119222e190be41486adda7c5153751c198ff39), including inference and quantization in [reference.py](neo_imagesr/reference.py) and calibration data in [strength.py](neo_imagesr/strength.py). Copyright © 2026 kandinskylab and gen-ai-team. See the [MIT license](LICENSE-Kandinsky).
+The ImageSR implementation includes adaptations of Kandinsky Lab's [Kandinsky ImageSR](https://github.com/kandinskylab/kandinsky-image-sr/tree/f8119222e190be41486adda7c5153751c198ff39), including inference and quantization in [reference.py](neo_imagesr/reference.py) and calibration data in [strength.py](neo_imagesr/strength.py). Copyright © 2026 kandinskylab and gen-ai-team. See the [MIT license](licenses/KandinskyImageSR/LICENSE-MIT).
 
 ## Code fetched by the installer
 

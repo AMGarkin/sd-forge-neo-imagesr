@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 gen-ai-team
 # SPDX-License-Identifier: AGPL-3.0-only AND MIT
 
-# Adapted from Kandinsky Lab fast.py and quantization.py. See LICENSE-Kandinsky.
+# Adapted from Kandinsky Lab fast.py and quantization.py. See licenses/KandinskyImageSR/LICENSE-MIT.
 """Single-image inference. Flash uses sliding two-dimensional neighborhoods."""
 
 import math
