@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Boundary-aware Hanning tiling used by the ImageSR pipeline."""
 
 from __future__ import annotations

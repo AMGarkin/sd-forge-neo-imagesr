@@ -6,3 +6,4 @@ __pycache__/
 /tests/
 
 neo_imagesr/seed_runtime/
+neo_imagesr/kvsr_runtime/

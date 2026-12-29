@@ -1,3 +1,8 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-FileCopyrightText: 2026 kandinskylab
+# SPDX-FileCopyrightText: 2026 gen-ai-team
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+
 # Adapted from Kandinsky Lab fast.py and quantization.py. See LICENSE-Kandinsky.
 """Single-image inference. Flash uses sliding two-dimensional neighborhoods."""
 
@@ -186,11 +191,14 @@ def vae_pass(fn, tensor, side, overlap, encode):
     xs, tw = vae_grid(w, side, overlap)
     if len(ys) == len(xs) == 1:
         return fn(tensor)
-    acc = tensor.new_zeros((1, 16 if encode else 3, h // dst, w // dst), dtype=torch.float32)
-    weights = torch.zeros_like(acc[:, :1])
+    acc = None
+    weights = tensor.new_zeros((1, 1, h // dst, w // dst), dtype=torch.float32)
     for y in ys:
         for x in xs:
             t = fn(tensor[..., y // src : (y + th) // src, x // src : (x + tw) // src])
+            if acc is None:
+                # A causal VAE changes the temporal length as well as spatial size.
+                acc = t.new_zeros((*t.shape[:-2], h // dst, w // dst), dtype=torch.float32)
             win = boundary_aware_window(
                 th // dst, tw // dst, top=y == 0, bottom=y + th == h, left=x == 0, right=x + tw == w, device=t.device
             )

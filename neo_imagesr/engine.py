@@ -1,8 +1,13 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Single-image Kandinsky SR, streaming one projection at a time from safetensors."""
 
 import json
 import logging
+from contextlib import nullcontext
 from functools import lru_cache, partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -109,7 +114,70 @@ class Projections:
         return F.linear(x, *self.projection(x, name))
 
 
-class Transformer(Projections):
+class WeightCache:
+    """Retain a stable subset of weights between images in one batch."""
+
+    def __init__(self):
+        """Start with an empty cache and no GPU memory budget."""
+        self.clear()
+
+    def clear(self):
+        """Drop retained tensors and reset the checkpoint identity and byte counters."""
+        self.key = None
+        self.entries = {}
+        self.used = self.limit = 0
+
+    def prepare(self, model, device, pixels, *, reserve=768 << 20):
+        """Invalidate stale weights and trim the cache to leave room for the padded output."""
+        path = Path(model).resolve()
+        stat = path.stat()
+        key = (path, stat.st_size, stat.st_mtime_ns, stat.st_ino, device)
+        if key != self.key:
+            self.clear()
+            self.key = key
+        # Allow for allocator overhead, streaming a projection, and resolution-dependent
+        # activations. Budget 96 bytes per output pixel plus the model-specific margin.
+        free, _ = torch.cuda.mem_get_info(device)
+        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        reserve += pixels * 96
+        self.limit = max(0, free + self.used - reserve)
+        while self.used > self.limit:
+            _, (_, size) = self.entries.popitem()
+            self.used -= size
+
+    def load(self, name, loader, *args):
+        """Reuse a cached value or retain the loaded tensors if they fit the remaining budget."""
+        if name in self.entries:
+            return self.entries[name][0]
+        value = loader(*args)
+        tensors = value if isinstance(value, tuple) else (value,)
+        size = sum(t.nbytes for t in tensors if t is not None)
+        if self.used + size <= self.limit:
+            self.entries[name] = value, size
+            self.used += size
+        return value
+
+
+class CachedProjections(Projections):
+    def __init__(self, state, device, cache=None):
+        """Initialize the checkpoint reader with an optional batch weight cache."""
+        super().__init__(state, device)
+        self.cache = cache
+
+    def get(self, name):
+        """Reuse individual tensors while leaving projection biases to the projection cache."""
+        if self.cache is None or name.endswith(".bias"):
+            return super().get(name)
+        return self.cache.load((type(self), name), super().get, name)
+
+    def projection(self, x, name):
+        """Load or reuse the projection and its bias for the requested activation dtype."""
+        if self.cache is None:
+            return super().projection(x, name)
+        return self.cache.load((type(self), name, x.dtype), super().projection, x, name)
+
+
+class Transformer(CachedProjections):
     def __init__(self, state, device, factor, creativity, check):
         """Infer the transformer layout and select a calibrated timestep from the checkpoint."""
         super().__init__(state, device)
@@ -192,12 +260,31 @@ def upscale(
     check=lambda: None,
     progress=lambda i, n: None,
     kernels="PyTorch",
+    *,
+    cache=None,
 ):
     """Run a native ImageSR pass and blend overlapping tiles for large outputs."""
-    with safe_open(str(checkpoint), framework="pt", device="cpu") as state:
+    # A single tile has no second pass to benefit from retained weights.
+    if cache is not None and cache.single and max(image.size) <= 1024 // factor:
+        cache = None
+
+    def build(state):
+        """Build the ImageSR transformer and VAE and configure their shared weight budget."""
         model = Transformer(state, device, factor, creativity, check)
         model.fused = select_kernels(kernels, device)
-        vae = load_vae(vae_path, device)
+        vae = cache.load("vae", load_vae, vae_path, device) if cache is not None else load_vae(vae_path, device)
+        if cache is not None:
+            model.cache = cache.load("weights", WeightCache)
+            # Leave space for a full 1024² VAE tile, attention and the CUDA allocator.
+            model.cache.prepare(checkpoint, device, 0, reserve=2560 << 20)
+        return model, vae
+
+    context = (nullcontext(cache.checkpoint(checkpoint)) if cache is not None
+               else safe_open(str(checkpoint), framework="pt", device="cpu"))
+    with context as state:
+        key = (checkpoint, vae_path, factor, creativity, device, kernels)
+        # Different native scales use different timesteps but share weights and VAE.
+        model, vae = cache.load(key, build, state) if cache is not None else build(state)
 
         def encode(t):
             """Encode RGB pixels using the scaled posterior mean."""

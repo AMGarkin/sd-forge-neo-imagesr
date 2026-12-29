@@ -1,9 +1,10 @@
-"""Single-frame RelayVSR for the Comfy-Org INT8 ConvRot and Flash pairs."""
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
 
-from contextlib import contextmanager
+"""Image and video RelayVSR for the Comfy-Org INT8 ConvRot and Flash pairs."""
+
+from contextlib import ExitStack
 from inspect import signature
-from pathlib import Path
-from threading import Timer
 
 import numpy as np
 import torch
@@ -11,16 +12,16 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 
-from .engine import BF, Projections
+from .engine import BF, CachedProjections, Projections, WeightCache
 
 
-def rotary_grid(h, w, axes, device):
-    """The time coordinate is zero for both the reference and the only frame."""
+def rotary_grid(h, w, axes, device, time=0):
+    """Wan uses keyframe positions, Flash uses time zero and minus one."""
     import comfy_kitchen as ck
 
     angles = []
-    positions = (torch.zeros(1, device=device), torch.arange(h, device=device)[:, None], torch.arange(w, device=device))
-    for pos, dim in zip(positions, axes):
+    positions = (torch.full((1,), float(time), device=device), torch.arange(h, device=device)[:, None], torch.arange(w, device=device))
+    for pos, dim in zip(positions, axes, strict=True):
         freq = 10000 ** (-torch.arange(0, dim, 2, device=device).float() / dim)
         angles.append((pos[..., None] * freq).expand(1, h, w, -1))
     phase = torch.cat(angles, -1).unsqueeze(-2)
@@ -61,99 +62,7 @@ def modulate(x, shift, scale):
     return F.layer_norm(x, (3072,), eps=1e-6) * (1 + scale) + shift
 
 
-# Forge serializes jobs. Only retain weights while waiting for the next image.
-_pending = {}
-
-
-@contextmanager
-def batch_cache(batch, more):
-    """Release on completion or failure, also expiring abandoned Extras batches."""
-    cache = None
-    if _pending:
-        previous, (slot, timer) = _pending.popitem()
-        timer.cancel()
-        if previous == batch:
-            cache = slot.get("weights")
-        slot.clear()
-    if more and cache is None:
-        cache = WeightCache()
-    try:
-        yield cache
-        if more and cache.entries:
-            # An interrupted job or an unreadable last file can skip the final callback.
-            slot = {"weights": cache}
-            timer = Timer(30, slot.clear)
-            timer.daemon = True
-            timer.start()
-            _pending[batch] = slot, timer
-            cache = None
-    finally:
-        if cache is not None:
-            cache.clear()
-
-
-class WeightCache:
-    """Retain a stable subset of Wan weights between images in one batch."""
-
-    def __init__(self):
-        """Start with an empty cache and no GPU memory budget."""
-        self.clear()
-
-    def clear(self):
-        """Drop retained tensors and reset the checkpoint identity and byte counters."""
-        self.key = None
-        self.entries = {}
-        self.used = self.limit = 0
-
-    def prepare(self, model, device, pixels):
-        """Invalidate stale weights and trim the cache to leave room for the padded output."""
-        path = Path(model).resolve()
-        stat = path.stat()
-        key = (path, stat.st_size, stat.st_mtime_ns, stat.st_ino, device)
-        if key != self.key:
-            self.clear()
-            self.key = key
-        # Allow for allocator overhead, streaming a projection, and resolution-dependent
-        # activations. Budget 96 bytes per output pixel plus a fixed 768 MiB margin.
-        free, _ = torch.cuda.mem_get_info(device)
-        free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-        reserve = (768 << 20) + pixels * 96
-        self.limit = max(0, free + self.used - reserve)
-        while self.used > self.limit:
-            _, (_, size) = self.entries.popitem()
-            self.used -= size
-
-    def load(self, name, loader, *args):
-        """Reuse a cached value or retain the loaded tensors if they fit the remaining budget."""
-        if name in self.entries:
-            return self.entries[name][0]
-        value = loader(*args)
-        tensors = value if isinstance(value, tuple) else (value,)
-        size = sum(t.nbytes for t in tensors if t is not None)
-        if self.used + size <= self.limit:
-            self.entries[name] = value, size
-            self.used += size
-        return value
-
-
-class Wan(Projections):
-    def __init__(self, state, device, cache=None):
-        """Initialize the Wan checkpoint reader with an optional batch weight cache."""
-        super().__init__(state, device)
-        self.cache = cache
-
-    def get(self, name):
-        """Reuse individual Wan tensors while leaving projection biases to the projection cache."""
-        if self.cache is None or name.endswith(".bias"):
-            return super().get(name)
-        return self.cache.load(name, super().get, name)
-
-    def projection(self, x, name):
-        """Load or reuse the projection and its bias for the requested activation dtype."""
-        if self.cache is None:
-            return super().projection(x, name)
-        return self.cache.load((name, x.dtype), super().projection, x, name)
-
+class Wan(CachedProjections):
     def rms(self, x, name):
         """Apply RMS normalization with the named Wan weights in the input dtype."""
         return F.rms_norm(x, (x.size(-1),), self.get(name + ".weight").to(x.dtype), 1e-6)
@@ -172,21 +81,49 @@ class Wan(Projections):
                          self.get("patch_embedding.bias").float(), stride=2)
         return low + patch.flatten(2).transpose(1, 2).to(BF)
 
-    def attention(self, x, source, name, grid=None):
+    def text_planes(self, source, name):
+        """Project the fixed text conditioning into reusable cross-attention keys and values."""
+        # Reuse the open checkpoint and its key index. Bypass the weight cache
+        # for these two large matrices because we cache their smaller outputs.
+        key = F.linear(source, *Projections.projection(self, source, name + ".k"))
+        value = F.linear(source, *Projections.projection(self, source, name + ".v"))
+        return self.rms(key, name + ".norm_k"), value
+
+    def attention(self, x, source, name, grid=None, history=None, layer=0, remember=True):
         """Use windowed self-attention with a rotary grid or global cross-attention without one."""
         from comfy_kitchen import window_attention
 
         q = self.rms(self.linear(x, name + ".q"), name + ".norm_q")
-        k = self.rms(self.linear(source, name + ".k"), name + ".norm_k")
-        v = self.linear(source, name + ".v")
         if grid is None:
+            if self.cache is None:
+                k, v = self.text_planes(source, name)
+            else:
+                k, v = self.cache.load((Wan, name, "text"), self.text_planes, source, name)
             heads = [t.view(1, -1, 24, 128).transpose(1, 2) for t in (q, k, v)]
             out = F.scaled_dot_product_attention(*heads).transpose(1, 2)
         else:
+            k = self.rms(self.linear(source, name + ".k"), name + ".norm_k")
+            v = self.linear(source, name + ".v")
             h, w = grid[:2]
             q, k, v = (t.view(1, h, w, 24, 128) for t in (q, k, v))
             q, k = rotate_pair(q, k, grid)
-            out = window_attention(q[:, None], k[:, None], v[:, None], (22, 40))
+            if history is None:
+                out = window_attention(q[:, None], k[:, None], v[:, None], (22, 40))
+            else:
+                past = history[layer]
+                # Store the three preceding keyframes as scaled INT8 rows in host
+                # memory. Only the current layer needs to be on the GPU.
+                rows = torch.stack((k, v))
+                planes = [
+                    data.to(self.device, non_blocking=True).to(BF) * scales.to(self.device, non_blocking=True)
+                    for data, scales in past
+                ]
+                keys, values = torch.stack([*planes, rows], dim=2).unbind(0)
+                out = window_attention(q[:, None], keys, values, (22, 40), temporal_window=4)
+                if remember:
+                    scale = (rows.abs().amax(-1, keepdim=True) / 127).clamp_min_(torch.finfo(rows.dtype).tiny)
+                    packed = (rows.float() / scale.float()).round_().clamp_(-127, 127).to(torch.int8)
+                    history[layer] = (*past[-2:], (packed.cpu(), scale.cpu()))
         return self.linear(out.reshape_as(x), name + ".o")
 
     def ffn_residual(self, x, y, name, gate):
@@ -202,10 +139,10 @@ class Wan(Projections):
                     return out
         return x.addcmul_(F.linear(F.gelu(y, approximate="tanh"), weight, bias), gate)
 
-    def predict(self, pixels, noise, factor, step):
+    def predict(self, pixels, noise, factor, step, position=0, history=None, remember=True):
         """Estimate the clean latent from noise and input pixels in one Euler step."""
         h, w = (n // 2 for n in noise.shape[-2:])
-        grid = rotary_grid(h, w, (44, 42, 42), self.device)
+        grid = rotary_grid(h, w, (44, 42, 42), self.device, position)
         x = self.input_projection(pixels, noise, factor)
         # One Euler step from sigma 1 to 0, with Wan's 1000-step time embedding.
         phase = 1000 * 10000 ** (-torch.arange(128, device=self.device).float() / 128)
@@ -219,7 +156,7 @@ class Wan(Projections):
             prefix = f"blocks.{i}."
             m = (time + self.get(prefix + "modulation").to(BF)).chunk(6, 1)
             y = modulate(x, m[0], m[1])
-            x.addcmul_(self.attention(y, y, prefix + "self_attn", grid), m[2])
+            x.addcmul_(self.attention(y, y, prefix + "self_attn", grid, history, i, remember), m[2])
             y = F.layer_norm(x, (3072,), self.get(prefix + "norm3.weight").to(BF),
                              self.get(prefix + "norm3.bias").to(BF), 1e-6)
             x.add_(self.attention(y, text, prefix + "cross_attn"))
@@ -230,17 +167,35 @@ class Wan(Projections):
         return noise - flow.permute(0, 5, 1, 3, 2, 4).reshape_as(noise).float()
 
 
-class Flash(Projections):
+class Flash(CachedProjections):
+    def _weight(self, name):
+        """Transfer one Flash checkpoint tensor to the inference device in bfloat16."""
+        return self.state.get_tensor(name).to(device=self.device, dtype=BF, non_blocking=True)
+
     def get(self, name):
-        """Load a Flash tensor onto the inference device in bfloat16."""
-        return super().get(name).to(BF)
+        """Cache Flash weights and biases directly in their inference dtype."""
+        if self.cache is None:
+            return self._weight(name)
+        return self.cache.load((Flash, name), self._weight, name)
+
+    def projection(self, x, name):
+        """Return the Flash projection matrix and its optional bias."""
+        bias = name + ".bias"
+        return self.get(name + ".weight"), self.get(bias) if bias in self.keys else None
+
+    def preload(self):
+        # Flash runs on every frame. Reserve its ~61 MiB before Wan fills the cache.
+        """Give frequently used Flash weights priority in the shared GPU cache."""
+        for name in sorted(self.keys):
+            if not name.startswith("condition_rgb_projection."):
+                self.get(name)
 
     def norm(self, x, name):
         """Apply RMS normalization over the last dimension using the named Flash weights."""
         return F.rms_norm(x, (x.size(-1),), self.get(name + ".weight"), 1e-5)
 
-    def block(self, x, prefix, grid, reference=None):
-        """Run a Flash block and return keys and values for reuse only on the reference pass."""
+    def block(self, x, prefix, grid, reference=None, past=None, past_grid=None):
+        """Return condition keys or a video plane positioned for the next frame."""
         from comfy_kitchen import window_attention
 
         h, w = grid[:2]
@@ -250,66 +205,132 @@ class Flash(Projections):
         q = self.linear(y, attn + "query").view(1, h, w, 8, 64)
         k = self.norm(self.linear(y, source + "key").view(1, h, w, 2, 64), attn + "key_norm")
         v = self.norm(self.linear(y, source + "value").view(1, h, w, 2, 64), attn + "value_norm")
+        raw_k = k
         q, k = rotate_pair(q, k, grid)
         q, k, v = q[:, None], k[:, None], v[:, None]
         windows = [(48, 48)]
+        kv = (k, v)
         if reference is not None:
-            # Both endpoints of the video interval are the same still image.
-            k, v = (torch.cat((ref, ref, cur), 1) for ref, cur in zip(reference, (k, v)))
-            windows = [(48, 48), (48, 48), (24, 24)]
+            if past_grid is not None:
+                previous_k, _ = rotate_pair(raw_k, raw_k, past_grid)
+                kv = (previous_k[:, None], v)
+            planes = [*reference]
+            if past is not None:
+                planes.append(past)
+            planes.append((k, v))
+            k, v = (torch.cat(items, 1) for items in zip(*planes, strict=True))
+            windows = [(48, 48)] * 2 + [(24, 24)] * (len(planes) - 2)
         y = window_attention(q, k, v, windows, clamp=False)
         x = x + self.linear(y.reshape_as(x), attn + "output")
         y = self.norm(x, prefix + "feed_forward_norm")
         gate, up = self.linear(y, prefix + "feed_forward.gate_up_proj").chunk(2, -1)
-        kv = (k, v) if reference is None else None
         return x + self.linear(F.silu(gate) * up, prefix + "feed_forward.down"), kv
 
+    def condition(self, latent, grid, step):
+        """Build per-layer Flash attention references from a Wan keyframe latent."""
+        ref = F.conv2d(latent.to(BF), self.get("condition_encoder.projection.weight"),
+                       self.get("condition_encoder.projection.bias"))
+        ref = self.norm(ref.flatten(2).transpose(1, 2), "condition_encoder.norm") + self.get("condition_type_embedding")
+        layers = []
+        for i in range(10):
+            step(30 + i)
+            ref, kv = self.block(ref, f"backbone.blocks.{i}.", grid)
+            layers.append(kv)
+        return layers
+
     def predict_residual(self, pixels, latent, factor, step):
-        """Decode the image and Wan latent into a full-resolution RGB residual."""
-        h, w = latent.shape[-2:]
-        grid = rotary_grid(h, w, (16, 24, 24), self.device)
+        """Predict a still-image residual using the same reference for both endpoints."""
+        grid = rotary_grid(*latent.shape[-2:], (16, 24, 24), self.device)
+        ref = self.condition(latent, grid, step)
+        return self.decode(pixels, factor, step, grid, (ref, ref))[0]
+
+    def decode(self, pixels, factor, step, grid, endpoints, history=None, past_grid=None):
+        """Decode a residual and collect the attention history for the next frame."""
+        h, w = grid[:2]
 
         def conv(x, name, stride=1, padding=0):
-            """Apply a 2D convolution with the named Flash weights and bias."""
+            """Apply a named Flash convolution with its checkpoint bias."""
             return F.conv2d(x, self.get(name + ".weight"), self.get(name + ".bias"), stride, padding)
 
-        ref = conv(latent.to(BF), "condition_encoder.projection")
-        ref = self.norm(ref.flatten(2).transpose(1, 2), "condition_encoder.norm") + self.get("condition_type_embedding")
         x = pixels.to(BF)
         for i, stride in enumerate((2, 2, 4 // factor)):
             x = F.silu(conv(x, f"lr_encoder.layers.{2*i}", stride, 1))
         x = conv(x, "lr_encoder.layers.6").flatten(2).transpose(1, 2)
         x = self.norm(x, "lr_encoder.norm") + self.get("video_type_embedding")
-        for i in range(10):
+        next_history = []
+        for i, refs in enumerate(zip(*endpoints, strict=True)):
             step(30 + i)
-            prefix = f"backbone.blocks.{i}."
-            ref, kv = self.block(ref, prefix, grid)
-            x, _ = self.block(x, prefix, grid, kv)
+            past = history[i] if history else None
+            x, kv = self.block(x, f"backbone.blocks.{i}.", grid, refs, past, past_grid)
+            if past_grid is not None:
+                next_history.append(kv)
         x = self.linear(F.silu(self.linear(x, "spatial_head.0")), "residual_projection")
-        return F.pixel_shuffle(x.transpose(1, 2).reshape(1, 768, h, w), 16)
+        return F.pixel_shuffle(x.transpose(1, 2).reshape(1, 768, h, w), 16), next_history
+
+
+def input_pixels(image, device, stride):
+    """Convert an image to normalized RGB and pad it to the model stride."""
+    w, h = image.size
+    pixels = torch.from_numpy(np.array(image.convert("RGB"))).to(device).permute(2, 0, 1)[None].float() / 127.5 - 1
+    return F.pad(pixels, (0, -w % (2 * stride), 0, -h % (2 * stride)), mode="replicate")
+
+
+class RelaySequence:
+    """Temporal state of one clip, independent of the optional weight cache."""
+
+    interval = 15
+
+    def __init__(self):
+        """Initialize keyframe, random generator and decoder state for one clip."""
+        self.single = False
+        self.last = False
+        self.position = 0
+        self.wan_history = [()] * 30
+        self.rng = None
+        self.endpoints = None
+        self.history = None
+        self.anchor = None
+
+    def frame(self, wan, flash, pixels, endpoint, shape, factor, seed, step):
+        """Update the interval endpoints when needed and restore the current frame."""
+        if endpoint is not None:
+            generator = torch.Generator().manual_seed(seed)
+            if self.rng is not None:
+                generator.set_state(self.rng)
+            self.wan_history = self.wan_history.copy()
+            if self.position == 0:
+                self.grid = rotary_grid(*shape[-2:], (16, 24, 24), pixels.device)
+                self.past_grid = rotary_grid(*shape[-2:], (16, 24, 24), pixels.device, -1)
+
+            def condition(source, remember=True):
+                """Generate a keyframe latent and convert it to Flash attention references."""
+                noise = torch.randn(shape, generator=generator).to(pixels.device)
+                latent = wan.predict(source, noise, factor, step, self.position, self.wan_history, remember)
+                self.position += 1
+                return flash.condition(latent, self.grid, step)
+
+            left = self.endpoints[1] if self.endpoints else condition(pixels, not self.single)
+            anchor = input_pixels(endpoint, pixels.device, 16 // factor)
+            right = left if self.single else condition(anchor, not self.last)
+            self.endpoints = (left, right)
+            self.rng = generator.get_state()
+            self.history = None
+            if self.anchor is not None:
+                # The shared boundary was already written. Decode it again only
+                # to initialize the next interval with its new right endpoint.
+                _, self.history = flash.decode(
+                    self.anchor, factor, step, self.grid, self.endpoints, None, self.past_grid
+                )
+            self.anchor = anchor
+
+        residual, self.history = flash.decode(
+            pixels, factor, step, self.grid, self.endpoints, self.history, self.past_grid
+        )
+        return residual
 
 
 @torch.inference_mode()
-def restore(image, model, vae, factor, seed, device, check, report, detail=1.0, *, cache=None):
-    """Retry once without retained weights if the working set exceeds the estimate."""
-    device = torch.device(device)
-    if cache is not None and detail and device.type == "cuda":
-        if device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        width, height = ((n * factor + 31) // 32 * 32 for n in image.size)
-        cache.prepare(model, device, width * height)
-        try:
-            return _restore(image, model, vae, factor, seed, device, check, report, detail, cache)
-        except torch.cuda.OutOfMemoryError:
-            if not cache.entries:
-                raise
-            cache.clear()
-        check()
-        torch.cuda.empty_cache()
-    return _restore(image, model, vae, factor, seed, device, check, report, detail, None)
-
-
-def _restore(image, model, vae, factor, seed, device, check, report, detail, cache):
+def restore(image, model, vae, factor, seed, device, check, report, detail=1.0, *, cache=None, temporal=None):
     """Add the RelayVSR residual scaled by detail to a bicubic upscale of the image."""
     import comfy_kitchen
 
@@ -325,15 +346,28 @@ def _restore(image, model, vae, factor, seed, device, check, report, detail, cac
 
     stride = 16 // factor
     w, h = image.size
-    pixels = torch.from_numpy(np.array(image.convert("RGB"))).to(device).permute(2, 0, 1)[None].float() / 127.5 - 1
-    pixels = F.pad(pixels, (0, -w % (2 * stride), 0, -h % (2 * stride)), mode="replicate")
+    pixels = input_pixels(image, device, stride)
     if detail:
         shape = (1, 48, pixels.size(2) // stride, pixels.size(3) // stride)
-        noise = torch.randn(shape, generator=torch.Generator().manual_seed(seed)).to(device)
-        with safe_open(str(model), framework="pt", device="cpu") as state:
-            latent = Wan(state, device, cache).predict(pixels, noise, factor, step)
-        with safe_open(str(vae), framework="pt", device="cpu") as state:
-            residual = Flash(state, device).predict_residual(pixels, latent, factor, step)
+        with ExitStack() as stack:
+            if cache is not None:
+                weights = cache.load("weights", WeightCache)
+                area = pixels.shape[-2] * pixels.shape[-1] * factor**2
+                weights.prepare(model, device, area * (4 if temporal else 1))
+                wan = cache.load("wan", Wan, cache.checkpoint(model), device, weights)
+                flash = cache.load("flash", Flash, cache.checkpoint(vae), device, weights)
+                if temporal and not temporal[0].position:
+                    flash.preload()
+            else:
+                wan = Wan(stack.enter_context(safe_open(str(model), framework="pt", device="cpu")), device)
+                flash = Flash(stack.enter_context(safe_open(str(vae), framework="pt", device="cpu")), device)
+            if temporal:
+                sequence, endpoint = temporal
+                residual = sequence.frame(wan, flash, pixels, endpoint, shape, factor, seed, step)
+            else:
+                noise = torch.randn(shape, generator=torch.Generator().manual_seed(seed)).to(device)
+                latent = wan.predict(pixels, noise, factor, step)
+                residual = flash.predict_residual(pixels, latent, factor, step)
     result = F.interpolate(pixels, scale_factor=factor, mode="bicubic", align_corners=False)
     if detail:
         result.add_(residual, alpha=detail)

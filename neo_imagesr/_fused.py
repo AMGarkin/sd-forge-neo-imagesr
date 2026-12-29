@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Inference-only QKV packing and fused RMSNorm + rotary for the 128-dimensional ImageSR heads."""
 
 import torch

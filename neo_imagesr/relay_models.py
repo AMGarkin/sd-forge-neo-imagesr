@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Identify the two Comfy-Org releases without loading weights into memory."""
 
 import json

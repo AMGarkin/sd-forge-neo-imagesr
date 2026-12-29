@@ -1,12 +1,19 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 import logging
 import secrets
+from contextlib import nullcontext
+from copy import copy
 from pathlib import Path
 
 import gradio as gr
+import torch
 from modules import scripts, shared, ui_common
 from modules.ui_components import InputAccordion
 from PIL import Image, ImageOps
 
+from .cache import image_cache
 from .color import METHODS, correct, method_name
 
 log = logging.getLogger("Neo ImageSR")
@@ -14,6 +21,26 @@ log = logging.getLogger("Neo ImageSR")
 
 DEFAULT_METHOD = "Wavelet"
 DEFAULT_STRENGTH = 50
+
+
+def prepare_device(mm, cache):
+    """Leave the allocator warm between inputs of the same batch."""
+    def prepare():
+        """Unload Forge models and release unused GPU memory before the first inference pass."""
+        mm.unload_all_models()
+        mm.soft_empty_cache()
+
+    if cache is None:
+        prepare()
+    else:
+        cache.load("device", prepare)
+
+
+def model_choices(cache, discover, *args):
+    """Only rescan files when a new clip or image starts."""
+    if cache is None:
+        return discover(*args)
+    return cache.load("choices", discover, *args)
 
 
 def color_strength(params, key):
@@ -156,7 +183,7 @@ class Cancelled(Exception):
 
 def check():
     """Stop inference when Forge receives a skip or interrupt request."""
-    if shared.state.interrupted or shared.state.skipped:
+    if shared.state.interrupted or shared.state.skipped or shared.state.stopping_generation:
         raise Cancelled()
 
 
@@ -198,56 +225,99 @@ class NeoImageSR(scripts.Script):
         ]
         return [enabled, model, vae, scale, creativity, width, height, kernels, cc, keep, strength]
 
-    def postprocess_image_after_composite(
-        self, p, pp, enabled, model, vae, scale, creativity, width, height, kernels, cc, keep, strength=100
-    ):
-        """Upscale the composited image and either replace it or queue a second result."""
+    def postprocess_image_after_composite(self, p, pp, enabled, model, *args, **kwargs):
+        """Share resources within a batch, and retry a failed allocation once without them."""
         if not enabled:
             return
         from backend import memory_management as mm
 
-        from neo_imagesr.engine import upscale
-
         state = shared.state
         old = state.textinfo, state.sampling_steps, state.sampling_step
+        video = getattr(pp, "neo_video_frame", False)
+        vae = None if self.suffix == "-relayvsr" else kwargs.get("vae", args[0] if args else None)
+        owner = (self.suffix, model, vae)
+        more = False
+        if video:
+            context = nullcontext(pp.neo_cache)
+        else:
+            if p is None:
+                batch = ("extras", state.time_start, owner)
+                more = state.job_no < state.job_count
+            else:
+                batch = ("generation", id(p), getattr(p, "iteration", 0), owner)
+                more = (pp.index + 1) % p.batch_size != 0
+            context = image_cache(batch, more, self.suffix == "-imagesr")
         try:
-            check()
-            models, vaes = choices()
-            if model not in models or vae not in vaes:
-                raise ValueError("Select an ImageSR checkpoint and FLUX.1 ae.safetensors, then retry.")
-            device = mm.get_torch_device()
-            if device.type != "cuda":
-                raise ValueError("This ImageSR backend requires CUDA.")
-            factor, size = target_size(pp.image.size, scale, width, height)
-            mm.unload_all_models()
-            mm.soft_empty_cache()
-            result = upscale(
-                pp.image, models[model], vaes[vae], factor, int(creativity), device, check, progress, kernels
-            )
-            if size != result.size:
-                result = ImageOps.fit(result, size, method=Image.Resampling.LANCZOS)
-            check()
-            params = {
-                "ImageSR model": model,
-                "ImageSR VAE": vae,
-                "ImageSR scale": scale,
-                "ImageSR width": int(width),
-                "ImageSR height": int(height),
-                "ImageSR kernels": kernels,
-                "ImageSR creativity": int(creativity),
-                "ImageSR color": method_name(cc),
-                "ImageSR color strength": int(strength),
-                "ImageSR output": f"{result.width}x{result.height}",
-            }
-            publish(p, pp, result, params, cc, strength, keep, "-imagesr")
+            with context as cache:
+                if cache is not None and not cache.disabled:
+                    if cache.owner != owner:
+                        cache.close()
+                        cache.owner = owner
+                    try:
+                        return self._upscale(p, pp, cache, model, *args, **kwargs)
+                    except torch.cuda.OutOfMemoryError:
+                        log.warning("Retrying %s without cached weights due to low VRAM", self.title())
+                        cache.close()
+                        cache.disabled = True
+                    torch.cuda.empty_cache()
+                return self._upscale(p, pp, None, model, *args, **kwargs)
         except Cancelled:
             return
         except Exception as exc:
-            log.exception("ImageSR failed, keeping original")
-            gr.Warning(f"ImageSR: {exc}")
+            if video:
+                raise
+            log.exception("%s failed, keeping original", self.title())
+            gr.Warning(f"{self.title()}: {exc}")
         finally:
-            state.textinfo, state.sampling_steps, state.sampling_step = old
-            mm.soft_empty_cache()
+            if not hasattr(pp, "neo_progress"):
+                state.textinfo, state.sampling_steps, state.sampling_step = old
+            if not video and (not more or state.interrupted or state.skipped):
+                mm.soft_empty_cache()
+
+    def _upscale(
+        self, p, pp, cache, model, vae, scale, creativity, width, height, kernels, cc, keep, strength=100
+    ):
+        """Upscale the composited image and either replace it or queue a second result."""
+        from backend import memory_management as mm
+
+        from neo_imagesr.engine import upscale
+
+        check()
+        models, vaes = model_choices(cache, choices)
+        if model not in models or vae not in vaes:
+            raise ValueError("Select an ImageSR checkpoint and FLUX.1 ae.safetensors, then retry.")
+        device = mm.get_torch_device()
+        if device.type != "cuda":
+            raise ValueError("This ImageSR backend requires CUDA.")
+        factor, size = target_size(pp.image.size, scale, width, height)
+        prepare_device(mm, cache)
+        def report(i, total):
+            """Report ImageSR tile progress for the active image or video frame."""
+            if hasattr(pp, "neo_progress"):
+                shared.state.textinfo = f"Kandinsky ImageSR - {i}/{total}"
+                pp.neo_progress.update("imagesr", pp.neo_index + i / total)
+            else:
+                progress(i, total)
+
+        result = upscale(
+            pp.image, models[model], vaes[vae], factor, int(creativity), device, check, report, kernels, cache=cache
+        )
+        if size != result.size:
+            result = ImageOps.fit(result, size, method=Image.Resampling.LANCZOS)
+        check()
+        params = {
+            "ImageSR model": model,
+            "ImageSR VAE": vae,
+            "ImageSR scale": scale,
+            "ImageSR width": int(width),
+            "ImageSR height": int(height),
+            "ImageSR kernels": kernels,
+            "ImageSR creativity": int(creativity),
+            "ImageSR color": method_name(cc),
+            "ImageSR color strength": int(strength),
+            "ImageSR output": f"{result.width}x{result.height}",
+        }
+        publish(p, pp, result, params, cc, strength, keep, "-imagesr")
 
     def postprocess(self, p, processed, *args):
         """Insert queued images and their metadata at matching gallery positions."""
@@ -345,64 +415,69 @@ class SeedVR2(NeoImageSR):
         ]
         return [enabled, model, vae, scale, seed, width, height, cc, keep, strength]
 
-    def postprocess_image_after_composite(
-        self, p, pp, enabled, model, vae, scale, seed, width, height, cc, keep, strength=100
+    def _upscale(
+        self, p, pp, cache, model, vae, scale, seed, width, height, cc, keep, strength=100
     ):
         """Run the selected one-step SeedVR2 model on the complete generated image."""
-        if not enabled:
-            return
         from backend import memory_management as mm
 
         from neo_imagesr.seed import restore
         from neo_imagesr.seed_models import discover
 
         state = shared.state
-        old = state.textinfo, state.sampling_steps, state.sampling_step
+
+        tracker = getattr(pp, "neo_progress", None)
+        index = getattr(pp, "neo_index", 0)
+        window = getattr(pp, "neo_window", None)
 
         def report(i, total):
             """Expose model staging and decoding progress to Forge."""
             state.textinfo = f"SeedVR2 - {i}/{total}"
-            state.sampling_steps, state.sampling_step = total, i
+            if tracker is None:
+                state.sampling_steps, state.sampling_step = total, i
+            elif window:
+                tracker.window("seed", index, *window, 4, i / total)
+            else:
+                tracker.update("seed", index + i / total)
 
-        try:
-            check()
-            models, vaes = discover(shared.models_path)
-            if model not in models or vae not in vaes:
-                raise ValueError("Select a SeedVR2 transformer and a SeedVR2 VAE.")
-            if not (Path(__file__).resolve().parents[1] / "neo_imagesr/seed_runtime/pos_emb.pt").is_file():
-                raise RuntimeError("SeedVR2 runtime missing. Enable extension installers and restart Forge. Check the startup log.")
-            path, depth = models[model]
-            _, size = target_size(pp.image.size, scale, width, height)
-            if seed == -1:
-                seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
-            actual = int(seed)
-            device = mm.get_torch_device()
-            if device.type != "cuda":
-                raise ValueError("SeedVR2 requires CUDA.")
-            mm.unload_all_models()
-            mm.soft_empty_cache()
-            result = restore(pp.image, path, depth, vaes[vae], size, actual, device, check, report)
-            check()
-            params = {
-                "SeedVR2 model": model,
-                "SeedVR2 VAE": vae,
-                "SeedVR2 scale": scale,
-                "SeedVR2 seed": actual,
-                "SeedVR2 width": int(width),
-                "SeedVR2 height": int(height),
-                "SeedVR2 color": method_name(cc),
-                "SeedVR2 color strength": int(strength),
-                "SeedVR2 output": f"{result.width}x{result.height}",
-            }
-            publish(p, pp, result, params, cc, strength, keep, self.suffix)
-        except Cancelled:
-            return
-        except Exception as exc:
-            log.exception("SeedVR2 failed, keeping original")
-            gr.Warning(f"SeedVR2: {exc}")
-        finally:
-            state.textinfo, state.sampling_steps, state.sampling_step = old
-            mm.soft_empty_cache()
+        check()
+        models, vaes = model_choices(cache, discover, shared.models_path)
+        if model not in models or vae not in vaes:
+            raise ValueError("Select a SeedVR2 transformer and a SeedVR2 VAE.")
+        if not (Path(__file__).resolve().parents[1] / "neo_imagesr/seed_runtime/pos_emb.pt").is_file():
+            raise RuntimeError("SeedVR2 runtime missing. Enable extension installers and restart Forge. Check the startup log.")
+        path, depth = models[model]
+        _, size = target_size(pp.image.size, scale, width, height)
+        if seed == -1:
+            seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
+        actual = int(seed)
+        device = mm.get_torch_device()
+        if device.type != "cuda":
+            raise ValueError("SeedVR2 requires CUDA.")
+        prepare_device(mm, cache)
+        frames = getattr(pp, "neo_seed_frames", None)
+        result = restore(
+            frames or pp.image, path, depth, vaes[vae], size, actual, device, check, report,
+            cache=cache, mode=getattr(pp, "neo_seed_mode", "Exact"),
+        )
+        check()
+        params = {
+            "SeedVR2 model": model,
+            "SeedVR2 VAE": vae,
+            "SeedVR2 scale": scale,
+            "SeedVR2 seed": actual,
+            "SeedVR2 width": int(width),
+            "SeedVR2 height": int(height),
+            "SeedVR2 color": method_name(cc),
+            "SeedVR2 color strength": int(strength),
+            "SeedVR2 output": f"{size[0]}x{size[1]}",
+        }
+        if frames:
+            params["SeedVR2 mode"] = "Native"
+            return result, params
+        if getattr(pp, "neo_video_frame", False):
+            params["SeedVR2 mode"] = "Frame-by-frame"
+        publish(p, pp, result, params, cc, strength, keep, self.suffix)
 
 
 class RelayVSR(NeoImageSR):
@@ -460,67 +535,68 @@ class RelayVSR(NeoImageSR):
         ]
         return [enabled, *controls.values()]
 
-    def postprocess_image_after_composite(
-        self, p, pp, enabled, model, seed, cc, keep, strength=DEFAULT_STRENGTH, detail=1.0
+    def _upscale(
+        self, p, pp, cache, model, seed, cc, keep, strength=DEFAULT_STRENGTH, detail=1.0
     ):
         """Upscale the composite with RelayVSR and publish the result with its settings."""
-        if not enabled:
-            return
         from backend import memory_management as mm
 
-        from .relay import batch_cache, restore
+        from .relay import restore
         from .relay_models import discover
 
         state = shared.state
-        old = state.textinfo, state.sampling_steps, state.sampling_step
 
         def report(i, total):
             """Update the Forge progress display for the current RelayVSR step."""
             state.textinfo = f"RelayVSR — {i}/{total}"
-            state.sampling_steps, state.sampling_step = total, i
-
-        try:
-            check()
-            pairs = discover(shared.models_path)
-            if model not in pairs:
-                raise ValueError("Select a RelayVSR model and refresh the list.")
-            path, vae, factor = pairs[model]
-            if vae is None:
-                raise ValueError(f"Install relayvsr_flash_vae_x{factor}_fp32.safetensors under models/VAE.")
-            if seed == -1:
-                seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
-            device = mm.get_torch_device()
-            if device.type != "cuda":
-                raise ValueError("RelayVSR requires CUDA.")
-            mm.unload_all_models()
-            mm.soft_empty_cache()
-            detail = float(detail)
-            if p is None:
-                # Extras increments job_no before processing each input.
-                batch = ("extras", state.time_start)
-                more = state.job_no < state.job_count
+            if hasattr(pp, "neo_progress"):
+                if temporal:
+                    pp.neo_progress.relay(pp.neo_index, temporal[0], i)
+                else:
+                    pp.neo_progress.update("relay", pp.neo_index + i / total)
             else:
-                batch = ("generation", id(p), p.iteration)
-                more = (pp.index + 1) % p.batch_size != 0
-            with batch_cache(batch, more and bool(detail)) as cache:
-                result = restore(pp.image, path, vae, factor, int(seed), device, check, report, detail, cache=cache)
-            check()
-            params = {
-                "RelayVSR model": model,
-                "RelayVSR VAE": vae.name,
-                "RelayVSR scale": factor,
-                "RelayVSR seed": int(seed),
-                "RelayVSR detail strength": detail,
-                "RelayVSR color": method_name(cc),
-                "RelayVSR color strength": int(strength),
-                "RelayVSR output": f"{result.width}x{result.height}",
-            }
-            publish(p, pp, result, params, cc, strength, keep, self.suffix)
-        except Cancelled:
-            return
-        except Exception as exc:
-            log.exception("RelayVSR failed, keeping original")
-            gr.Warning(f"RelayVSR: {exc}")
-        finally:
-            state.textinfo, state.sampling_steps, state.sampling_step = old
-            mm.soft_empty_cache()
+                state.sampling_steps, state.sampling_step = total, i
+
+        check()
+        pairs = model_choices(cache, discover, shared.models_path)
+        if model not in pairs:
+            raise ValueError("Select a RelayVSR model and refresh the list.")
+        path, vae, factor = pairs[model]
+        if vae is None:
+            raise ValueError(f"Install relayvsr_flash_vae_x{factor}_fp32.safetensors under models/VAE.")
+        if seed == -1:
+            seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
+        device = mm.get_torch_device()
+        if device.type != "cuda":
+            raise ValueError("RelayVSR requires CUDA.")
+        prepare_device(mm, cache)
+        detail = float(detail)
+        temporal = getattr(pp, "neo_relay", None)
+        if temporal:
+            # Commit the next state only after this frame succeeds. Retrying
+            # after an allocation failure must not advance noise or history.
+            temporal = copy(temporal[0]), temporal[1]
+        result = restore(
+            pp.image, path, vae, factor, int(seed), device, check, report, detail,
+            cache=cache, temporal=temporal,
+        )
+        check()
+        params = {
+            "RelayVSR model": model,
+            "RelayVSR VAE": vae.name,
+            "RelayVSR scale": factor,
+            "RelayVSR seed": int(seed),
+            "RelayVSR detail strength": detail,
+            "RelayVSR color": method_name(cc),
+            "RelayVSR color strength": int(strength),
+            "RelayVSR output": f"{result.width}x{result.height}",
+        }
+        if getattr(pp, "neo_video_frame", False):
+            params["RelayVSR mode"] = "Native" if temporal else "Frame-by-frame"
+        if temporal:
+            pp.neo_relay = temporal
+            if cc in ("Wavelet", "AdaIN") and strength and hasattr(pp, "neo_relay_worker"):
+                # Only CPU-local color methods can run alongside the next GPU pass.
+                pp.neo_relay_result = pp.neo_relay_worker.submit(correct, pp.image, result, cc, strength)
+                cc = "None"
+        publish(p, pp, result, params, cc, strength, keep, self.suffix)

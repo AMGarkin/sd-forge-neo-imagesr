@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Optional post-upscale color matching shared by both Forge panels."""
 
 import cv2

@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 AMGarkin
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """SeedVR2 model discovery without loading the inference runtime."""
 
 from pathlib import Path
