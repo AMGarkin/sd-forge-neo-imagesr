@@ -5,7 +5,7 @@ from gradio.context import get_blocks_context
 from modules.scripts_postprocessing import ScriptPostprocessing
 from modules.ui_components import InputAccordion
 
-from .panels import NeoImageSR, SeedVR2, defaults, panel_controls, seed_choices
+from .panels import NeoImageSR, RelayVSR, SeedVR2, defaults, panel_controls, seed_choices
 
 
 class ImageSRExtras(ScriptPostprocessing):
@@ -20,14 +20,7 @@ class ImageSRExtras(ScriptPostprocessing):
             return {}
         video = gr.State(False)
         with gr.Column() as group, InputAccordion(False, label=self.name) as enabled:
-            labels = (
-                ("Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults)
-                if self.kandinsky
-                else ("SeedVR2 model", "SeedVR2 VAE", seed_choices)
-            )
-            model, vae, scale, detail, width, height, kernels, cc, keep, strength = panel_controls(
-                *labels, kandinsky=self.kandinsky, extras=True
-            )
+            controls = self.build_controls()
         tabs = {"extras_single_tab", "extras_batch_process_tab", "extras_batch_directory_tab", "extras_single_video"}
         for block in list(get_blocks_context().blocks.values()):
             if isinstance(block, gr.Tab) and block.elem_id in tabs:
@@ -37,8 +30,18 @@ class ImageSRExtras(ScriptPostprocessing):
                     outputs=[video, group],
                     queue=False,
                 )
+        return {"enabled": enabled, **controls, "video": video}
+
+    def build_controls(self):
+        labels = (
+            ("Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults)
+            if self.kandinsky
+            else ("SeedVR2 model", "SeedVR2 VAE", seed_choices)
+        )
+        model, vae, scale, detail, width, height, kernels, cc, keep, strength = panel_controls(
+            *labels, kandinsky=self.kandinsky, extras=True
+        )
         controls = {
-            "enabled": enabled,
             "model": model,
             "vae": vae,
             "scale": scale,
@@ -48,7 +51,6 @@ class ImageSRExtras(ScriptPostprocessing):
             "cc": cc,
             "keep": keep,
             "strength": strength,
-            "video": video,
         }
         if self.kandinsky:
             controls["kernels"] = kernels
@@ -65,3 +67,12 @@ class SeedVR2Extras(ImageSRExtras):
     order = 1002
     panel = SeedVR2
     kandinsky = False
+
+
+class RelayVSRExtras(ImageSRExtras):
+    name = "RelayVSR"
+    order = 1003
+    panel = RelayVSR
+
+    def build_controls(self):
+        return self.panel().controls(extras=True)

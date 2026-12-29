@@ -1,4 +1,4 @@
-# Kandinsky ImageSR and SeedVR2 for Forge Neo
+# Kandinsky ImageSR, SeedVR2 and RelayVSR for Forge Neo
 
 Restore detail or enlarge still images in **txt2img**, **img2img** and **Extras**. Each upscaler has its own panel. You can install just one model family. No additional prompt or text encoder is needed.
 
@@ -18,7 +18,7 @@ Requires an NVIDIA GPU with CUDA and BF16 support. The tested setup used an RTX 
 
 ## Which files should I download?
 
-**For a single general-purpose choice on an 8 GB card, download the two files in the first row.** If you already have a compatible FLUX.1 VAE, reuse it. Choose SeedVR2 instead if you prefer a dedicated restoration model with a controllable noise seed.
+For fast 2× or 4× enlargement, try [RelayVSR](#relayvsr-for-still-images). Choose Kandinsky Flash for a compact general-purpose model with adjustable creativity, or SeedVR2 for restoration at custom sizes with a repeatable seed.
 
 | Use case | Transformer → `models/Stable-diffusion/` | Matching VAE → `models/VAE/` |
 | --- | --- | --- |
@@ -26,6 +26,21 @@ Requires an NVIDIA GPU with CUDA and BF16 support. The tested setup used an RTX 
 | Compact SeedVR2, 8 GB tested | [SeedVR2 1.4B Sharp FP16 · 2.89 GB](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/seedvr2_distill_6L_1.4B_sharp_fp16.safetensors) | [SeedVR2 ema_vae_fp16.safetensors](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/ema_vae_fp16.safetensors) |
 
 FLUX.1 access may require signing in to Hugging Face and accepting the model terms. File sizes above are download sizes, not VRAM requirements.
+
+### RelayVSR for still images
+
+Choose one or both [Comfy-Org RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR) pairs. Each transformer needs its own Flash decoder. Keep the filenames below, including the RelayVSR prefix.
+
+| Native scale | Transformer → `models/Stable-diffusion/` | Flash decoder → `models/VAE/` |
+| --- | --- | --- |
+| 2× | [relayvsr_x2_lightx2v_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors) | [relayvsr_flash_vae_x2_fp32.safetensors](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/vae/relayvsr_flash_vae_x2_fp32.safetensors) |
+| 4× | [relayvsr_x4_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/diffusion_models/relayvsr_x4_int8_convrot.safetensors) | [relayvsr_flash_vae_x4_fp32.safetensors](https://huggingface.co/Comfy-Org/RelayVSR/resolve/main/vae/relayvsr_flash_vae_x4_fp32.safetensors) |
+
+Each pair is about 5.29 GB on disk. Select the model in the RelayVSR panel to set the scale. The extension searches subfolders and matches the Flash decoder automatically by its embedded scale. A missing decoder is flagged in the model list. Use refresh after adding it. The original Wan VAE and the separate kopper checkpoints are unsupported.
+
+**Detail Strength** controls how much detail the Flash decoder adds to a bicubic enlargement. Start at **1.00** for the full model output. If skin or fine textures look too sharp, try **0.70** with the same seed. At **0.00**, the extension skips inference and uses bicubic enlargement alone. Color correction runs afterward. Set it to **None** for a plain bicubic comparison.
+
+RelayVSR runs a single frame through Wan and Flash. It streams weights to the GPU and processes the full image without tiling. Both scales were tested on an RTX 4060 8 GB with a 513 × 385 input and Forge's `comfy-kitchen` 0.2.45. A version with `window_attention` is required. No ComfyUI installation is needed.
 
 ### Other compatible transformers
 
@@ -60,21 +75,22 @@ A panel appears only if a matching transformer is found at startup. Restart Forg
 
 | Control | Effect |
 | --- | --- |
-| Scale | 1× restores detail at the current size. 2× and 4× enlarge both dimensions. Older 19-timestep Kandinsky files lack 1×. |
-| Custom | Set one dimension and leave the other at zero to preserve the aspect ratio. Setting both can crop the image centrally. Each dimension is limited to 4× its input size. |
+| Scale · Kandinsky and SeedVR2 | 1× restores detail at the current size. 2× and 4× enlarge both dimensions. Older 19-timestep Kandinsky files lack 1×. |
+| Custom · Kandinsky and SeedVR2 | Set one dimension and leave the other at zero to preserve the aspect ratio. Setting both can crop the image centrally. Each dimension is limited to 4× its input size. |
 | Creativity · Kandinsky | 0–8. The default is 2 for a conservative result. Higher values allow more changes. |
-| Seed · SeedVR2 | −1 reuses the generation seed or chooses a random seed in Extras. Enter a fixed number to repeat a restoration. |
+| Seed · SeedVR2 and RelayVSR | −1 reuses the generation seed or chooses a random seed in Extras. Enter a fixed number to repeat a restoration. |
+| Detail Strength · RelayVSR | 0.00–1.00 in steps of 0.01. The default of 1.00 preserves the original RelayVSR behavior. |
 | Color correction | Wavelet at 50% is the default. Wavelet transfers broad color differences, LAB Histogram matches color distributions and AdaIN matches channel means and contrast. None or 0% skips the extra pass. |
 | VAE and kernels | Expand the lower settings to change the VAE. Kandinsky Auto tries Triton and falls back to PyTorch if initialization fails. |
 | Save Original Image | Keep the image entering this pass alongside the restored result. Disable to replace it. Forge controls disk saving. |
 
-Flash already applies wavelet correction internally. A second correction is compatible but may affect skin tones and contrast. Choose None to keep only the built-in adjustment.
+Kandinsky Flash already applies wavelet correction internally. A second correction is compatible but may affect skin tones and contrast. Choose None to keep only the built-in adjustment.
 
 ## Troubleshooting
 
 - **Missing SeedVR2 runtime** — Check the Forge startup log, Git connectivity and extension installer settings. Restart Forge to retry the automatic download.
 - **Out of memory** — Reduce the output dimensions or use 2× instead of 4×. SeedVR2 streams blocks to the GPU but processes the complete latent. Kandinsky blends overlapping tiles and can use substantial system RAM. Large Flash outputs may show differences near tile boundaries.
-- **NATTEN unavailable** — Flash automatically uses PyTorch SDPA. It may be slower. NATTEN is optional and separate from Triton. On Windows the upstream project does not regularly test or support builds. For typical Windows installations, leave it off.
+- **NATTEN unavailable** — Kandinsky Flash automatically uses PyTorch SDPA. It may be slower. NATTEN is optional and separate from Triton. On Windows the upstream project does not regularly test or support builds. For typical Windows installations, leave it off.
 
 ### Optional NATTEN installation
 
@@ -93,5 +109,7 @@ python -m pip install --only-binary=:all: --no-deps natten==0.21.7+torch2130cu13
 If no matching wheel exists, keep using SDPA. Avoid changing Forge's PyTorch version just for this optimization. Restart Forge after installation.
 
 ## Credits
+
+The still-image backend follows the [RelayVSR architecture](https://github.com/kopperx/RelayVSR) and the [ComfyUI inference conventions](https://github.com/Comfy-Org/ComfyUI/blob/cf82f2ac9899a04303c1b7cdbbfb17e5c74d0733/comfy/ldm/wan/model_vsr.py) for the Comfy-Org weights.
 
 Includes code adapted from [Kandinsky Lab](https://github.com/kandinskylab/kandinsky-image-sr/tree/f8119222e190be41486adda7c5153751c198ff39) under the [MIT license](LICENSE-Kandinsky). The separately downloaded [SeedVR2 runtime](https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler) carries its own Apache-2.0 license. Model weights are distributed separately under their respective terms.

@@ -21,6 +21,22 @@ def color_strength(params, key):
     return int(params.get(key + " strength", 100 if key in params else DEFAULT_STRENGTH))
 
 
+def seed_control(extras):
+    return gr.Number(
+        value=-1,
+        precision=0,
+        minimum=-1,
+        label="Seed (-1 = random)" if extras else "Seed (-1 = generation seed)",
+    )
+
+
+def color_controls():
+    method = gr.Dropdown(choices=list(METHODS), value=DEFAULT_METHOD, label="Color Correction Method")
+    strength = gr.Slider(0, 100, value=DEFAULT_STRENGTH, step=1, label="Color Correction Strength (%)")
+    method.change(lambda v: gr.update(interactive=v != "None"), inputs=method, outputs=strength, queue=False)
+    return method, strength
+
+
 def panel_controls(model_label, vae_label, get_choices, *, kandinsky, extras=False):
     """Arrange sizing and color controls side by side, with hardware settings below."""
     models, vaes = get_choices()
@@ -38,16 +54,9 @@ def panel_controls(model_label, vae_label, get_choices, *, kandinsky, extras=Fal
             if kandinsky:
                 detail = gr.Slider(0, 8, value=2, step=1, label="Creativity")
             else:
-                detail = gr.Number(
-                    value=-1,
-                    precision=0,
-                    minimum=-1,
-                    label="Seed (-1 = random)" if extras else "Seed (-1 = generation seed)",
-                )
+                detail = seed_control(extras)
         with gr.Column(min_width=230):
-            method = gr.Dropdown(choices=list(METHODS), value=DEFAULT_METHOD, label="Color Correction Method")
-            strength = gr.Slider(0, 100, value=DEFAULT_STRENGTH, step=1, label="Color Correction Strength (%)")
-            method.change(lambda v: gr.update(interactive=v != "None"), inputs=method, outputs=strength, queue=False)
+            method, strength = color_controls()
 
     kernels = None
     with gr.Accordion("VAE and kernels" if kandinsky else "VAE", open=not vaes["value"]), gr.Row():
@@ -389,6 +398,112 @@ class SeedVR2(NeoImageSR):
         except Exception as exc:
             log.exception("SeedVR2 failed, keeping original")
             gr.Warning(f"SeedVR2: {exc}")
+        finally:
+            state.textinfo, state.sampling_steps, state.sampling_step = old
+            mm.soft_empty_cache()
+
+
+class RelayVSR(NeoImageSR):
+    suffix = "-relayvsr"
+
+    def title(self):
+        return "RelayVSR"
+
+    def show(self, is_img2img):
+        from .relay_models import discover
+
+        return scripts.AlwaysVisible if discover(shared.models_path) else None
+
+    @staticmethod
+    def choices(current=None):
+        from .relay_models import discover
+
+        pairs = discover(shared.models_path)
+        options = []
+        for name, (_, vae, factor) in pairs.items():
+            status = "" if vae else " (missing Flash VAE)"
+            options.append((f"{factor}× — {name}{status}", name))
+        default = next((name for name, (_, vae, _) in pairs.items() if vae), next(iter(pairs), None))
+        return {"choices": options, "value": current if current in pairs else default}
+
+    def controls(self, extras=False):
+        with gr.Row():
+            model = gr.Dropdown(label="RelayVSR model and scale", **self.choices())
+            refresh = ui_common.ToolButton(value=ui_common.refresh_symbol, tooltip="Refresh models and VAEs")
+        refresh.click(lambda m: gr.update(**self.choices(m)), inputs=model, outputs=model, queue=False)
+        with gr.Row():
+            with gr.Column(min_width=260):
+                seed = seed_control(extras)
+                detail = gr.Slider(0, 1, value=1.0, step=0.01, label="Detail Strength")
+            with gr.Column(min_width=230):
+                cc, strength = color_controls()
+        keep = gr.Checkbox(True, label="Save Original Image")
+        return {"model": model, "seed": seed, "cc": cc, "keep": keep, "strength": strength, "detail": detail}
+
+    def ui(self, *args, **kwargs):
+        with InputAccordion(False, label=self.title()) as enabled:
+            controls = self.controls()
+        self.infotext_fields = [
+            (enabled, lambda d: "RelayVSR model" in d),
+            (controls["model"], "RelayVSR model"),
+            (controls["seed"], "RelayVSR seed"),
+            (controls["detail"], lambda d: float(d.get("RelayVSR detail strength", 1.0))),
+            (controls["cc"], lambda d: method_name(d.get("RelayVSR color", DEFAULT_METHOD))),
+            (controls["strength"], lambda d: color_strength(d, "RelayVSR color")),
+        ]
+        return [enabled, *controls.values()]
+
+    def postprocess_image_after_composite(
+        self, p, pp, enabled, model, seed, cc, keep, strength=DEFAULT_STRENGTH, detail=1.0
+    ):
+        if not enabled:
+            return
+        from backend import memory_management as mm
+
+        from .relay import restore
+        from .relay_models import discover
+
+        state = shared.state
+        old = state.textinfo, state.sampling_steps, state.sampling_step
+
+        def report(i, total):
+            state.textinfo = f"RelayVSR — {i}/{total}"
+            state.sampling_steps, state.sampling_step = total, i
+
+        try:
+            check()
+            pairs = discover(shared.models_path)
+            if model not in pairs:
+                raise ValueError("Select a RelayVSR model and refresh the list.")
+            path, vae, factor = pairs[model]
+            if vae is None:
+                raise ValueError(f"Install relayvsr_flash_vae_x{factor}_fp32.safetensors under models/VAE.")
+            if seed == -1:
+                seed = secrets.randbits(32) if p is None else p.seeds[pp.index % p.batch_size]
+            device = mm.get_torch_device()
+            if device.type != "cuda":
+                raise ValueError("RelayVSR requires CUDA.")
+            mm.unload_all_models()
+            mm.soft_empty_cache()
+            detail = float(detail)
+            result = restore(pp.image, path, vae, factor, int(seed), device, check, report, detail)
+            check()
+            params = {
+                "RelayVSR model": model,
+                "RelayVSR VAE": vae.name,
+                "RelayVSR scale": factor,
+                "RelayVSR seed": int(seed),
+                "RelayVSR detail strength": detail,
+                "RelayVSR color": method_name(cc),
+                "RelayVSR color strength": int(strength),
+                "RelayVSR output": f"{result.width}x{result.height}",
+            }
+            publish(p, pp, result, params, cc, strength, keep, self.suffix)
+        except Cancelled:
+            return
+        except Exception as exc:
+            log.exception("RelayVSR failed, keeping original")
+            gr.Warning(f"RelayVSR: {exc}")
         finally:
             state.textinfo, state.sampling_steps, state.sampling_step = old
             mm.soft_empty_cache()

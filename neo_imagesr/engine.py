@@ -75,21 +75,12 @@ def load_vae(path, device):
     return model.eval().to(device=device, dtype=BF)
 
 
-class Transformer:
-    def __init__(self, state, device, factor, creativity, check):
-        """Infer the transformer layout and select a calibrated timestep from the checkpoint."""
-        self.state, self.device, self.check = state, device, check
+class Projections:
+    """Stream floating-point and ConvRot layers from an open safetensors file."""
+
+    def __init__(self, state, device):
+        self.state, self.device = state, device
         self.keys = set(state.keys())
-        self.flash = "bridge.weight" in self.keys
-        self.depth = 47 if self.flash else 50
-        meta = state.metadata() or {}
-        cfg = json.loads(meta.get("kandinsky-imagesr.transformer_config", meta.get("config", "{}")))
-        n = state.get_slice("time_embed_table").get_shape()[0]
-        times = cfg.get("baked_timesteps", TIMES if n == 26 else TIMES[-19:])
-        self.t = CREATIVITY_TIMESTEPS[factor][creativity]
-        if len(times) != n or self.t not in times:
-            raise ValueError("Unsupported timestep for this checkpoint. Try 2x or 4x.")
-        self.index = times.index(self.t)
 
     def get(self, name):
         """Transfer one named tensor to the inference device."""
@@ -111,6 +102,23 @@ class Transformer:
         else:
             weight = weight.to(device=self.device, dtype=x.dtype)
         return F.linear(x, weight, bias)
+
+
+class Transformer(Projections):
+    def __init__(self, state, device, factor, creativity, check):
+        """Infer the transformer layout and select a calibrated timestep from the checkpoint."""
+        super().__init__(state, device)
+        self.check = check
+        self.flash = "bridge.weight" in self.keys
+        self.depth = 47 if self.flash else 50
+        meta = state.metadata() or {}
+        cfg = json.loads(meta.get("kandinsky-imagesr.transformer_config", meta.get("config", "{}")))
+        n = state.get_slice("time_embed_table").get_shape()[0]
+        times = cfg.get("baked_timesteps", TIMES if n == 26 else TIMES[-19:])
+        self.t = CREATIVITY_TIMESTEPS[factor][creativity]
+        if len(times) != n or self.t not in times:
+            raise ValueError("Unsupported timestep for this checkpoint. Try 2x or 4x.")
+        self.index = times.index(self.t)
 
     def __call__(self, z):
         """Predict the flow correction for a single latent image."""
