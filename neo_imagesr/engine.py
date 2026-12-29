@@ -79,6 +79,7 @@ class Projections:
     """Stream floating-point and ConvRot layers from an open safetensors file."""
 
     def __init__(self, state, device):
+        """Cache the checkpoint keys and set the target device for tensor transfers."""
         self.state, self.device = state, device
         self.keys = set(state.keys())
 

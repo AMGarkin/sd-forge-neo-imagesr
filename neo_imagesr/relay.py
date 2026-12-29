@@ -21,20 +21,24 @@ def rotary_grid(h, w, axes, device):
 
 
 def rotate(x, grid):
+    """Rotate adjacent feature pairs using the cosine and sine grids."""
     cos, sin = grid
     a, b = x.float().unflatten(-1, (-1, 2)).unbind(-1)
     return torch.stack((a * cos - b * sin, b * cos + a * sin), -1).flatten(-2).to(x.dtype)
 
 
 def modulate(x, shift, scale):
+    """Apply layer normalization followed by per-feature scaling and shifting."""
     return F.layer_norm(x, (3072,), eps=1e-6) * (1 + scale) + shift
 
 
 class Wan(Projections):
     def rms(self, x, name):
+        """Apply RMS normalization with the named Wan weights in the input dtype."""
         return F.rms_norm(x, (x.size(-1),), self.get(name + ".weight").to(x.dtype), 1e-6)
 
     def input_projection(self, pixels, noise, factor):
+        """Combine low-resolution image features with patch embeddings of the noise."""
         if factor == 4:
             pixels = F.interpolate(pixels, scale_factor=4, mode="bilinear", align_corners=False)
         x = F.pixel_unshuffle(pixels, 4 * factor).to(BF)
@@ -48,6 +52,7 @@ class Wan(Projections):
         return low + patch.flatten(2).transpose(1, 2).to(BF)
 
     def attention(self, x, source, name, grid=None):
+        """Use windowed self-attention with a rotary grid or global cross-attention without one."""
         from comfy_kitchen import window_attention
 
         q = self.rms(self.linear(x, name + ".q"), name + ".norm_q")
@@ -63,6 +68,7 @@ class Wan(Projections):
         return self.linear(out.reshape_as(x), name + ".o")
 
     def predict(self, pixels, noise, factor, step):
+        """Estimate the clean latent from noise and input pixels in one Euler step."""
         h, w = (n // 2 for n in noise.shape[-2:])
         grid = rotary_grid(h, w, (44, 42, 42), self.device)
         x = self.input_projection(pixels, noise, factor)
@@ -91,12 +97,15 @@ class Wan(Projections):
 
 class Flash(Projections):
     def get(self, name):
+        """Load a Flash tensor onto the inference device in bfloat16."""
         return super().get(name).to(BF)
 
     def norm(self, x, name):
+        """Apply RMS normalization over the last dimension using the named Flash weights."""
         return F.rms_norm(x, (x.size(-1),), self.get(name + ".weight"), 1e-5)
 
     def block(self, x, prefix, grid, reference=None):
+        """Run a Flash block and return keys and values for reuse only on the reference pass."""
         from comfy_kitchen import window_attention
 
         h, w = grid[0].shape[1:3]
@@ -120,10 +129,12 @@ class Flash(Projections):
         return x + self.linear(F.silu(gate) * up, prefix + "feed_forward.down"), kv
 
     def predict_residual(self, pixels, latent, factor, step):
+        """Decode the image and Wan latent into a full-resolution RGB residual."""
         h, w = latent.shape[-2:]
         grid = rotary_grid(h, w, (16, 24, 24), self.device)
 
         def conv(x, name, stride=1, padding=0):
+            """Apply a 2D convolution with the named Flash weights and bias."""
             return F.conv2d(x, self.get(name + ".weight"), self.get(name + ".bias"), stride, padding)
 
         ref = conv(latent.to(BF), "condition_encoder.projection")
@@ -144,6 +155,7 @@ class Flash(Projections):
 
 @torch.inference_mode()
 def restore(image, model, vae, factor, seed, device, check, report, detail=1.0):
+    """Add the RelayVSR residual scaled by detail to a bicubic upscale of the image."""
     import comfy_kitchen
 
     if not 0 <= detail <= 1:
@@ -152,6 +164,7 @@ def restore(image, model, vae, factor, seed, device, check, report, detail=1.0):
         raise RuntimeError("Update Forge's comfy-kitchen to a version with window_attention support.")
 
     def step(i):
+        """Check for cancellation and report progress across both models."""
         check()
         report(i, 40)
 

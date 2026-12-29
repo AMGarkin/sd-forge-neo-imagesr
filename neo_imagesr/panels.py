@@ -22,6 +22,7 @@ def color_strength(params, key):
 
 
 def seed_control(extras):
+    """Create a seed input whose label explains what -1 means in the current tab."""
     return gr.Number(
         value=-1,
         precision=0,
@@ -31,6 +32,7 @@ def seed_control(extras):
 
 
 def color_controls():
+    """Build the color correction controls and disable strength when correction is off."""
     method = gr.Dropdown(choices=list(METHODS), value=DEFAULT_METHOD, label="Color Correction Method")
     strength = gr.Slider(0, 100, value=DEFAULT_STRENGTH, step=1, label="Color Correction Strength (%)")
     method.change(lambda v: gr.update(interactive=v != "None"), inputs=method, outputs=strength, queue=False)
@@ -407,15 +409,18 @@ class RelayVSR(NeoImageSR):
     suffix = "-relayvsr"
 
     def title(self):
+        """Return the RelayVSR panel title."""
         return "RelayVSR"
 
     def show(self, is_img2img):
+        """Show the panel when Forge has at least one RelayVSR transformer."""
         from .relay_models import discover
 
         return scripts.AlwaysVisible if discover(shared.models_path) else None
 
     @staticmethod
     def choices(current=None):
+        """List model scales, flag missing VAEs, and preserve a valid selection."""
         from .relay_models import discover
 
         pairs = discover(shared.models_path)
@@ -427,6 +432,7 @@ class RelayVSR(NeoImageSR):
         return {"choices": options, "value": current if current in pairs else default}
 
     def controls(self, extras=False):
+        """Build the RelayVSR controls shared by generation and Extras tabs."""
         with gr.Row():
             model = gr.Dropdown(label="RelayVSR model and scale", **self.choices())
             refresh = ui_common.ToolButton(value=ui_common.refresh_symbol, tooltip="Refresh models and VAEs")
@@ -441,6 +447,7 @@ class RelayVSR(NeoImageSR):
         return {"model": model, "seed": seed, "cc": cc, "keep": keep, "strength": strength, "detail": detail}
 
     def ui(self, *args, **kwargs):
+        """Create the RelayVSR accordion and map its controls to infotext fields."""
         with InputAccordion(False, label=self.title()) as enabled:
             controls = self.controls()
         self.infotext_fields = [
@@ -456,6 +463,7 @@ class RelayVSR(NeoImageSR):
     def postprocess_image_after_composite(
         self, p, pp, enabled, model, seed, cc, keep, strength=DEFAULT_STRENGTH, detail=1.0
     ):
+        """Upscale the composite with RelayVSR and publish the result with its settings."""
         if not enabled:
             return
         from backend import memory_management as mm
@@ -467,6 +475,7 @@ class RelayVSR(NeoImageSR):
         old = state.textinfo, state.sampling_steps, state.sampling_step
 
         def report(i, total):
+            """Update the Forge progress display for the current RelayVSR step."""
             state.textinfo = f"RelayVSR — {i}/{total}"
             state.sampling_steps, state.sampling_step = total, i
 

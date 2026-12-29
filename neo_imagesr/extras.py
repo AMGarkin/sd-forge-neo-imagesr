@@ -33,6 +33,7 @@ class ImageSRExtras(ScriptPostprocessing):
         return {"enabled": enabled, **controls, "video": video}
 
     def build_controls(self):
+        """Build the Extras controls for Kandinsky ImageSR or SeedVR2."""
         labels = (
             ("Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults)
             if self.kandinsky
@@ -75,4 +76,5 @@ class RelayVSRExtras(ImageSRExtras):
     panel = RelayVSR
 
     def build_controls(self):
+        """Reuse the RelayVSR panel controls with Extras seed handling."""
         return self.panel().controls(extras=True)
