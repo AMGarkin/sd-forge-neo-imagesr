@@ -40,6 +40,8 @@ Each pair is about 5.29 GB on disk. Select the model in the RelayVSR panel to se
 
 **Detail Strength** controls how much detail the Flash decoder adds to a bicubic enlargement. Start at **1.00** for the full model output. If skin or fine textures look too sharp, try **0.70** with the same seed. At **0.00**, the extension skips inference and uses bicubic enlargement alone. Color correction runs afterward. Set it to **None** for a plain bicubic comparison.
 
+Within a generation batch or an Extras batch, RelayVSR keeps as many Wan weights in VRAM as the available memory and output size allow. The first image fills the cache. Later images reuse those weights. The cache is released after the last image or after 30 seconds of inactivity. If GPU memory runs out with cached weights, RelayVSR retries the image once without caching.
+
 RelayVSR runs a single frame through Wan and Flash. It streams weights to the GPU and processes the full image without tiling. Both scales were tested on an RTX 4060 8 GB with a 513 × 385 input and Forge's `comfy-kitchen` 0.2.45. A version with `window_attention` is required. No ComfyUI installation is needed.
 
 ### Other compatible transformers

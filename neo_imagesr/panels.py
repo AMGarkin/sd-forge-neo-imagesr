@@ -468,7 +468,7 @@ class RelayVSR(NeoImageSR):
             return
         from backend import memory_management as mm
 
-        from .relay import restore
+        from .relay import batch_cache, restore
         from .relay_models import discover
 
         state = shared.state
@@ -495,7 +495,15 @@ class RelayVSR(NeoImageSR):
             mm.unload_all_models()
             mm.soft_empty_cache()
             detail = float(detail)
-            result = restore(pp.image, path, vae, factor, int(seed), device, check, report, detail)
+            if p is None:
+                # Extras increments job_no before processing each input.
+                batch = ("extras", state.time_start)
+                more = state.job_no < state.job_count
+            else:
+                batch = ("generation", id(p), p.iteration)
+                more = (pp.index + 1) % p.batch_size != 0
+            with batch_cache(batch, more and bool(detail)) as cache:
+                result = restore(pp.image, path, vae, factor, int(seed), device, check, report, detail, cache=cache)
             check()
             params = {
                 "RelayVSR model": model,

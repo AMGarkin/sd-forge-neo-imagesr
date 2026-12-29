@@ -87,8 +87,8 @@ class Projections:
         """Transfer one named tensor to the inference device."""
         return self.state.get_tensor(name).to(self.device)
 
-    def linear(self, x, name):
-        """Apply a floating-point or ConvRot projection loaded on demand."""
+    def projection(self, x, name):
+        """Load the weight and optional bias for one floating-point or ConvRot projection."""
         weight = self.state.get_tensor(name + ".weight")
         bias = self.get(name + ".bias").to(x.dtype) if name + ".bias" in self.keys else None
         if name + ".comfy_quant" in self.keys:
@@ -102,7 +102,11 @@ class Projections:
             )
         else:
             weight = weight.to(device=self.device, dtype=x.dtype)
-        return F.linear(x, weight, bias)
+        return weight, bias
+
+    def linear(self, x, name):
+        """Apply a floating-point or ConvRot projection loaded on demand."""
+        return F.linear(x, *self.projection(x, name))
 
 
 class Transformer(Projections):
