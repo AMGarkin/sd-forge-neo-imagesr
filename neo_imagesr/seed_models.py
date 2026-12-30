@@ -8,6 +8,18 @@ from pathlib import Path
 from safetensors import SafetensorError, safe_open
 
 
+def supports_video(root, name):
+    """Check the decoder layout even for renamed or replaced VAE checkpoints."""
+    if not name or Path(name).anchor or ".." in Path(name).parts:
+        return False
+    try:
+        with safe_open(str(Path(root) / "VAE" / name), framework="pt", device="cpu") as state:
+            keys = set(state.keys())
+            return "decoder.conv_in.weight" in keys and "decoder.inp.weight" not in keys
+    except (OSError, SafetensorError):
+        return False
+
+
 def discover(root):
     """Identify supported transformer depths and standalone SeedVR2 VAE layouts."""
     models, vaes = {}, {}

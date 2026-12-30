@@ -144,15 +144,15 @@ def _read_convrot_weight(state, layer, value, shape, quant, device, dtype=torch.
         ):
             raise ValueError(f"Invalid W4A8 ConvRot weight or scales for {layer}")
         params = AsymW4A8Int8Layout.Params(
-            scale=relative.to(device),
+            scale=relative.to(device, non_blocking=True),
             orig_dtype=dtype,
             orig_shape=tuple(shape),
-            s_channel=channel.to(device),
-            codebook=codebook.to(device),
+            s_channel=channel.to(device, non_blocking=True),
+            codebook=codebook.to(device, non_blocking=True),
             group_size=group_size,
             convrot_groupsize=group,
         )
-        return value.to(device), "AsymW4A8Int8Layout", params
+        return value.to(device, non_blocking=True), "AsymW4A8Int8Layout", params
 
     scale = state.get_tensor(f"{layer}.weight_scale")
     if (
@@ -163,13 +163,13 @@ def _read_convrot_weight(state, layer, value, shape, quant, device, dtype=torch.
     ):
         raise ValueError(f"Invalid INT8 ConvRot weight or scales for {layer}")
     params = TensorWiseINT8Layout.Params(
-        scale=scale.reshape(-1, 1).to(device),
+        scale=scale.reshape(-1, 1).to(device, non_blocking=True),
         orig_dtype=dtype,
         orig_shape=tuple(shape),
         convrot=True,
         convrot_groupsize=group,
     )
-    return value.to(device), "TensorWiseINT8Layout", params
+    return value.to(device, non_blocking=True), "TensorWiseINT8Layout", params
 
 
 def vae_grid(n, side, overlap):

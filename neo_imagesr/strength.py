@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: 2026 gen-ai-team
 # SPDX-License-Identifier: MIT
 
-# Kandinsky Lab calibration, see licenses/KandinskyImageSR/LICENSE-MIT
+"""Map ImageSR scale and creativity to Kandinsky Lab's calibrated timesteps."""
+
+# See licenses/KandinskyImageSR/LICENSE-MIT
 CREATIVITY_TIMESTEPS = {
     1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118),
     2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30),

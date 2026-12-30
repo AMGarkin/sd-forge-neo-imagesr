@@ -44,7 +44,7 @@ def discover(root):
 
 def cast_to(tensor, dtype, device):
     """Move a tensor to the requested device and precision."""
-    return tensor.to(device=device, dtype=dtype)
+    return tensor.to(device=device, dtype=dtype, non_blocking=True)
 
 
 def cast_bias_weight(conv, x=None, *, dtype=None, device=None, **kwargs):
@@ -124,7 +124,7 @@ def staged(model, device):
     """Keep the original CPU parameters intact and release GPU copies after each stage."""
     original = model.state_dict(keep_vars=True)
     try:
-        model.load_state_dict({k: v.to(device) for k, v in original.items()}, assign=True)
+        model.load_state_dict({k: v.to(device, non_blocking=True) for k, v in original.items()}, assign=True)
         yield
     finally:
         model.load_state_dict(original, assign=True)
@@ -251,7 +251,10 @@ def restore(images, paths, scale, seed, offset, device, check, report, small=Fal
     codec, scaling = cache.load(vae, load_codec, vae)
     latent = encode(codec, pipeline.pad(video, *plan.padded), device, check, enc_side, advance)
     del video
-    torch.cuda.empty_cache()
+    # Staging already releases the previous model. Reuse its allocator blocks
+    # between stages unless we're running the low-memory path.
+    if small:
+        torch.cuda.empty_cache()
     up = cache.load(up_path, load_upscaler, up_path, plan.tiling)
     starts = []
     h, w = (n // 16 for n in plan.tile)
@@ -263,7 +266,8 @@ def restore(images, paths, scale, seed, offset, device, check, report, small=Fal
             starts.append(up(tile)[0].permute(1, 2, 3, 0).float().cpu())
             advance()
     del up, tile, latent
-    torch.cuda.empty_cache()
+    if small:
+        torch.cuda.empty_cache()
     dit, settings, sr = cache.load(model_path, load_dit, model_path)
     kernels = pipeline.dit_kernels(mode.lower(), device)
     results = []
@@ -275,7 +279,8 @@ def restore(images, paths, scale, seed, offset, device, check, report, small=Fal
             results.append(out.cpu())
             advance(2)
     del dit, starts, out
-    torch.cuda.empty_cache()
+    if small:
+        torch.cuda.empty_cache()
     canvas = pipeline.blend_latents(results, plan, "cpu")
     decoded = decode(codec, scaling, canvas, device, check, dec_side, advance)
     h, w = plan.out_size

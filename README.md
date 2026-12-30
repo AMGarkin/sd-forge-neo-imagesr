@@ -1,6 +1,6 @@
 # Image and video upscaling for Forge Neo
 
-Restore detail at the original size or enlarge images and videos. Process existing files in **Extras**, including image batches, or upscale the final image from **txt2img** or **img2img**. You only need the files for one model family. No extra prompt or text encoder is required.
+Restore detail at the original size or enlarge images and videos. Process existing files in **Extras**, including image batches, or upscale the final image or video from **txt2img** or **img2img**. You only need the files for one model family. No extra prompt or text encoder is required.
 
 ## Choose a model
 
@@ -38,14 +38,54 @@ Enable one upscaler panel, choose the model and scale, then click **Generate**. 
 
 ## Upscale a video
 
+### Immediately after generation
+
+In **txt2img** or **img2img**, set up Wan 2.2, MiniMax H3 or LTX Video as usual. H3 and LTX each work when their respective Forge Neo extension is installed and enabled. Wan needs neither extension.
+
+1. Enable **Video Upscale** and turn on one upscaler inside it. Leave the separate image panels off. If you use H3, turn off its own upscaler to avoid scaling twice.
+2. Choose a scale. For Kandinsky VSR or native SeedVR2, start with **Fast** and leave **Frames per window** on **Auto**.
+3. Click **Generate**. The extension waits for the generator to save the clip, then reads that file and upscales it.
+
+Forge displays the upscaled copy and keeps the original in the same folder. The copy adds `-imagesr-0000` or the next available number to the filename. The panel processes the final MP4 or MKV returned by the generator. For a multi-clip Wan batch, this is the last clip. Still images are skipped.
+
+### Existing video
+
 1. Open **Extras → Single Video** and enter the local path to your video in **Input Clip**.
 2. Enable one upscaler and turn off the standard **Upscale** operation. Choose a scale that gives even width and height for H.264.
-3. For Kandinsky VSR or SeedVR2, start with **Fast** and the default **Frames per window**. A window is a group of frames processed together. Larger windows can speed up processing but use more memory.
+3. For Kandinsky VSR or SeedVR2, start with **Fast** and leave **Frames per window** on **Auto**.
 4. Click **Generate**. The gallery shows the last frame. The log shows the saved file path. Forge uses its general output folder if configured, otherwise its video folder.
 
-**For consistent motion**, use Kandinsky VSR or leave **Native SeedVR2 video** or **Native RelayVSR video** enabled. Turning off native video processes each frame independently, which can cause flicker. Kandinsky ImageSR always processes frames independently.
+### Video settings and output
+
+In both **Video Upscale** and **Extras**, a window is a group of frames processed together. Larger windows reduce repeated work but need more memory.
+
+| Model | Frames per window | Shared frames between windows |
+| --- | --- | --- |
+| Kandinsky VSR | **Auto**, 17, 25 or 33 | 9 |
+| Native SeedVR2 | **Auto** or 5 to 33 in steps of 4 | 1 for a 5-frame window, otherwise 3 |
+
+**Auto** estimates the window size from free VRAM and output resolution after Forge unloads the generation models. Kandinsky VSR also checks available system RAM. If a CUDA allocation still fails after the model's memory-saving retry, Auto retries the same frames with a smaller window down to the minimum. Choose a fixed number to keep the window size the same across runs.
+
+**For consistent motion**, use Kandinsky VSR or leave **Native SeedVR2 video** or **Native RelayVSR video** enabled. Turning off native video processes each frame independently, which can cause flicker. RelayVSR uses a fixed keyframe interval. Kandinsky ImageSR always processes frames independently.
 
 The extension preserves frame timestamps and copies audio tracks without re-encoding. Forge's MP4 or MKV, CRF, preset and H.264 profile settings apply. **Interrupt** or **Skip** cancels the entire clip and discards the partial output. The source file stays untouched.
+
+## Performance
+
+ImageSR, Kandinsky VSR and RelayVSR queue weight transfers to the GPU without waiting after each tensor. Kandinsky VSR also reuses GPU memory between stages, except in its low-memory mode. These optimizations are automatic.
+
+On an RTX 4060 with 8 GB of VRAM, the following INT8 tests produced identical RGB pixels before and after the transfer and memory changes. Times are medians after warm-up and exclude video file decoding and encoding. Each video test covers nine frames with the model cache active. ImageSR loads the weights for each image.
+
+| Model | Input | Scale | Before | After |
+| --- | --- | --- | ---: | ---: |
+| Kandinsky ImageSR Flash | 320 × 256 | 2× | 1,448 ms | 1,345 ms |
+| Kandinsky ImageSR Original | 320 × 256 | 2× | 3,304 ms | 3,077 ms |
+| Kandinsky VSR | 224 × 128 | 2× | 6,003 ms | 5,509 ms |
+| Kandinsky VSR | 128 × 96 | 4× | 6,049 ms | 5,567 ms |
+| RelayVSR | 256 × 160 | 2× | 252 ms | 199 ms |
+| RelayVSR | 192 × 128 | 4× | 310 ms | 299 ms |
+
+Results vary with resolution, model, available memory and weight reuse. SeedVR2 uses separate [VAE optimizations](#seedvr2) that can introduce small rounding differences.
 
 ## Model downloads
 
@@ -66,7 +106,7 @@ Download [FLUX.1 ae.safetensors](https://huggingface.co/black-forest-labs/FLUX.1
 
 ### Kandinsky 6.0 VSR 2.0
 
-This panel appears only in **Single Video**. For 2× or 2.25×, download the **first three files**. For 4×, use the first two files and the 4× latent upscaler. Install both latent upscalers to enable every scale.
+This video-only panel is available in **Video Upscale** and **Extras → Single Video**. For 2× or 2.25×, download the **first three files**. For 4×, use the first two files and the 4× latent upscaler. Install both latent upscalers to enable every scale.
 
 | Download | Forge folder | Required for |
 | --- | --- | --- |
@@ -75,7 +115,7 @@ This panel appears only in **Single Video**. For 2× or 2.25×, download the **f
 | [Latent upscaler 2×](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/resolve/main/latent_upscale_models/kandinsky-sr/kandinsky6_sr_latent_upscaler_x2_bf16.safetensors) | `models/latent_upscale_models/` | 2× and 2.25× |
 | [Latent upscaler 4×](https://huggingface.co/PedroMarinhoDev/Kandinsky-SR-ComfyUI/resolve/main/latent_upscale_models/kandinsky-sr/kandinsky6_sr_latent_upscaler_x4_bf16.safetensors) | `models/latent_upscale_models/` | 4× |
 
-**Frames per window** defaults to 33. Try 25 or 17 to reduce memory use. Adjacent windows share nine frames for blending. **Fast** uses larger decoder tiles and fused kernels when available. **Exact** uses smaller tiles and can produce slightly different detail. At 2.25×, the extension resizes the input before the 2× pass and rounds the output to even dimensions.
+**Fast** uses larger decoder tiles and fused kernels when available. **Exact** uses smaller tiles and can produce slightly different detail. At 2.25×, the extension resizes the input before the 2× pass and rounds the output to even dimensions.
 
 ### SeedVR2
 
@@ -87,9 +127,11 @@ Download the [full ema_vae_fp16.safetensors](https://huggingface.co/lvladikov/Se
 | [3B FP8 · 3.39 GB](https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/seedvr2_ema_3b_fp8_e4m3fn.safetensors) | Mid-sized model |
 | [7B Sharp FP8 · 8.24 GB](https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/seedvr2_ema_7b_sharp_fp8_e4m3fn.safetensors) | Larger model with higher transfer costs |
 
-The [distilled VAE](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/ema_vae_distill_fp16.safetensors) works for still images and independent frames only. To use it on a clip, disable **Native SeedVR2 video**.
+For still images and independent video frames, the extension automatically [combines the temporal weights](https://huggingface.co/lvladikov/SeedVR2-1.4B#if-you-only-ever-upscale-still-images-a-free-%E2%89%884%C3%97-speedup-in-the-vae) of eligible SeedVR2 VAE layers into 2D filters. The filters are reused while the VAE is loaded. Rounding can cause small pixel differences. Native video keeps the original 3D layers.
 
-For native video, **SeedVR2 frames per window** defaults to 9 and ranges from 5 to 33 in steps of 4. Larger windows can be faster because they reduce repeated work, but require more VRAM. **Fast** uses less overlap between VAE tiles. Try **Exact** if you see tile boundaries.
+The [distilled VAE](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/ema_vae_distill_fp16.safetensors) works for still images and independent frames only. Selecting it automatically turns off **Native SeedVR2 video** and disables the window and mode controls. To resume temporal processing, select the full VAE and turn native video back on.
+
+For native video, **Fast** uses less overlap between VAE tiles and lets cuDNN handle spatial padding in compatible 3D convolutions. Each optimized convolution retains its two previous inputs and retries with the original implementation if GPU memory runs out. Choose **Exact** for the original VAE computation and tile overlap.
 
 ### RelayVSR
 

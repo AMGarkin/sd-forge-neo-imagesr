@@ -3,8 +3,10 @@
 
 """One-step SeedVR2 inference for images and temporal windows."""
 
+from contextlib import contextmanager, nullcontext
 from itertools import chain
 from pathlib import Path
+from types import MethodType
 from weakref import ref
 
 import numpy as np
@@ -12,6 +14,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
+
+from .windows import seed_reserve
 
 DTYPE = torch.bfloat16
 SCALE = 0.9152
@@ -61,7 +65,13 @@ def transformer(path, depth, device, check, progress, reuse=False, reserve=3072 
             window_method=["720pwin_by_size_bysize", "720pswin_by_size_bysize"] * (depth // 2),
             **extra,
         )
-    model.load_state_dict(load_file(str(path)), assign=True)
+    weights = load_file(str(path))
+    # ComfyUI exports bundle conditioning alongside the transformer parameters.
+    # The runtime already supplies the same fixed positive embedding.
+    weights.pop("positive_conditioning", None)
+    weights.pop("negative_conditioning", None)
+    model.load_state_dict(weights, assign=True)
+    del weights
     for name, module in model.named_children():
         if name != "blocks":
             module.to(device=device, dtype=DTYPE)
@@ -159,6 +169,98 @@ def autoencoder(path, device):
     return vae.eval().to(device=device), tiny
 
 
+def _still_forward(layer, disabled):
+    """Keep the original video path and avoid a reference cycle with the owning layer."""
+    owner = ref(layer)
+    original = type(layer).forward
+    # Causal padding repeats frame zero. Sum before rounding back to the inference dtype.
+    kernel = layer.weight.sum(dim=2, dtype=torch.float32).to(
+        dtype=layer.weight.dtype, memory_format=torch.channels_last
+    )
+
+    def forward(input, memory_state):
+        """Use the collapsed kernel only for an isolated frame without causal history."""
+        conv = owner()
+        if memory_state != disabled or not torch.is_tensor(input) or input.ndim != 5 or input.size(2) != 1:
+            return original(conv, input, memory_state)
+        conv.memory = None
+        x = input.squeeze(2).contiguous(memory_format=torch.channels_last)
+        return F.conv2d(x, kernel, conv.bias, conv.stride[1:], conv.padding[1:], conv.dilation[1:], conv.groups).unsqueeze(2)
+
+    return forward
+
+
+def optimize_still_vae(vae):
+    """Collapse eligible causal convolutions once per still-image VAE instance."""
+    from .seed_runtime.src.models.video_vae_v3.modules.causal_inflation_lib import (
+        InflatedCausalConv3d,
+        MemoryState,
+    )
+
+    if getattr(vae, "_neo_still", False):
+        return
+    for layer in vae.modules():
+        if not isinstance(layer, InflatedCausalConv3d):
+            continue
+        depth = layer.kernel_size[0]
+        if (depth > 1 and layer.stride[0] == layer.dilation[0] == 1
+                and layer.temporal_padding * 2 == depth - 1 and layer.padding_mode == "zeros"):
+            layer.forward = _still_forward(layer, MemoryState.DISABLED)
+    vae._neo_still = True
+
+
+def _video_forward(conv, input, memory_state):
+    """Keep causal history in NDHWC and let cuDNN handle spatial padding."""
+    from .seed_runtime.src.models.video_vae_v3.modules.types import MemoryState
+
+    original = type(conv).forward
+    if (not torch.is_tensor(input) or input.ndim != 5 or input.size(0) != 1
+            or memory_state == MemoryState.UNSET or conv.memory_device != "same"):
+        return original(conv, input, memory_state)
+
+    history = conv.memory if memory_state == MemoryState.ACTIVE else None
+    if history is None:
+        history = input[:, :, :1].expand(-1, -1, 2, -1, -1)
+    try:
+        frames = torch.cat((history, input), dim=2).contiguous(memory_format=torch.channels_last_3d)
+        # A view would retain the whole slice. A one-frame slice also needs
+        # the previous slice's last frame for the next causal convolution.
+        tail = None
+        if memory_state != MemoryState.DISABLED:
+            tail = frames[:, :, -2:].clone(memory_format=torch.channels_last_3d)
+        result = conv._conv_forward(frames, conv.weight, conv.bias)
+    except torch.cuda.OutOfMemoryError:
+        # Retry with the runtime's spatial splitting and the unmodified history.
+        frames = tail = None
+    else:
+        conv.memory = tail
+        return result
+    return original(conv, input, memory_state)
+
+
+@contextmanager
+def fast_video_convs(module):
+    """Override only compatible layers for the duration of one native Fast pass."""
+    from .seed_runtime.src.models.video_vae_v3.modules.causal_inflation_lib import (
+        InflatedCausalConv3d,
+    )
+
+    patched = []
+    try:
+        for layer in module.modules():
+            if (isinstance(layer, InflatedCausalConv3d) and "forward" not in vars(layer)
+                    and layer.kernel_size[0] == 3 and layer.temporal_padding == 1
+                    and layer.stride[0] == layer.dilation[0] == layer.groups == 1
+                    and layer.padding_mode == "zeros"):
+                layer.forward = MethodType(_video_forward, layer)
+                patched.append(layer)
+        yield
+    finally:
+        for layer in patched:
+            layer.memory = None
+            del layer.forward
+
+
 def tiny_decode(z, weights):
     """Decode a single frame with the three residual stages of the distilled VAE."""
 
@@ -205,6 +307,8 @@ def restore(
     fast = temporal and mode == "Fast"
     if temporal and tiny is not None:
         raise ValueError("Native SeedVR2 video requires ema_vae_fp16.safetensors. The distilled decoder is image-only.")
+    if not window:
+        optimize_still_vae(vae)
     if temporal:
         vae.set_causal_slicing(split_size=4, memory_device="same")
         if fast and not getattr(vae, "_neo_channels_last", False):
@@ -254,7 +358,8 @@ def restore(
             z = z[0].transpose(0, 1)
         return z.float() * SCALE
 
-    z = vae_pass(encode, x, side, overlap, True).to(DTYPE)
+    with fast_video_convs(vae.encoder) if fast else nullcontext():
+        z = vae_pass(encode, x, side, overlap, True).to(DTYPE)
     del x
     if temporal:
         torch.cuda.empty_cache()
@@ -271,11 +376,7 @@ def restore(
             # latent window, so its working set grows with all three dimensions.
             # Approximate peak bytes per tile pixel and per 2x2 latent patch,
             # with room for the FP32 canvas, streamed blocks and CUDA allocator.
-            tile_area = min((h + 15) // 16 * 16, side) * min((w + 15) // 16 * 16, side)
-            vae_bytes = tile_area * 27000 + (count + pad) * h * w * 12
-            tokens = z.shape[0] * z.shape[2] * z.shape[3] // 4
-            dit_bytes = tokens * (105000 if depth == 32 else 125000)
-            reserve = (1536 << 20) + max(vae_bytes, dit_bytes + (1024 << 20))
+            reserve = seed_reserve(size, count + pad, side, depth)
         model = cache.load(
             "transformer", transformer, path, depth, device, check, block_progress, True, reserve, fast
         )
@@ -313,7 +414,8 @@ def restore(
             return vae.decode(tile.transpose(0, 1).unsqueeze(0)).sample[0].transpose(0, 1).float()
         return (tiny_decode(tile, tiny) if tiny else vae.decode(tile).sample).float()
 
-    out = vae_pass(decode, corrected, side, overlap, False)[..., :h, :w]
+    with fast_video_convs(vae.decoder) if fast else nullcontext():
+        out = vae_pass(decode, corrected, side, overlap, False)[..., :h, :w]
     if not all(torch.isfinite(frame).all() for frame in out):
         raise ValueError("Non-finite SeedVR2 output")
     steps = total if temporal else depth + 2

@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: 2026 AMGarkin
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Streaming Extras video processing using Forge's PyAV dependency."""
+"""Stream existing and generated clips through Forge upscalers using PyAV."""
 
+import logging
 import secrets
 from collections import deque
 from contextlib import ExitStack
@@ -14,7 +15,10 @@ from tempfile import TemporaryDirectory
 
 import av
 
+from . import windows
 from .cache import ModelCache
+
+log = logging.getLogger(__name__)
 
 
 class VideoProgress:
@@ -67,9 +71,9 @@ class VideoProgress:
         self.update("relay", self.total * (6 * wan + flash) / (6 * keys + self.total))
 
 
-def video_settings(runner, args):
+def video_settings(runner, args, *, generation_seed=None):
     """Use the runner's actual UI offsets, including reordered or disabled scripts."""
-    from .extras import ImageSRExtras, KandinskyVSRExtras
+    from .extras import ImageSRExtras, KandinskyVSRExtras, SeedVR2Extras
 
     settings = list(args)
     active = False
@@ -80,10 +84,13 @@ def video_settings(runner, args):
         if not settings[indices["enabled"]]:
             continue
         active = True
+        # A saved preset or an immediate submit can precede the VAE change event.
+        if isinstance(script, SeedVR2Extras) and not script.supports_video(settings[indices["vae"]]):
+            settings[indices["native"]] = False
         if "keep" in indices:
             settings[indices["keep"]] = False
         if "seed" in indices and settings[indices["seed"]] == -1:
-            settings[indices["seed"]] = secrets.randbits(32)
+            settings[indices["seed"]] = generation_seed if generation_seed is not None else secrets.randbits(32)
     return settings if active else None
 
 
@@ -115,7 +122,7 @@ def install_video_handler():
 
 
 class VideoStopped(Exception):
-    pass
+    """Abort the clip before publishing a partially processed video."""
 
 
 def configure_encoder(dst, video, rate, opts, image, info):
@@ -232,6 +239,18 @@ def video_jobs(frames, runner, settings, check):
         yield pp, pts, after
 
 
+def _window_memory(cache, owner, device):
+    """Measure free VRAM after releasing the previous stage and Forge generation models."""
+    from backend import memory_management as mm
+
+    from .panels import prepare_device
+
+    cache.close()
+    cache.owner = owner
+    prepare_device(mm, cache)
+    return mm.get_free_memory(device)
+
+
 def kandinsky_windows(frames, values, check):
     """Align the noise grid across windows and crossfade the nine shared frames."""
     import torch
@@ -245,8 +264,9 @@ def kandinsky_windows(frames, values, check):
     models, vaes, upscalers = kvsr.discover(shared.models_path)
     mode = values["mode"]
     scale = float(values["scale"] or 0)
-    length = int(values["window"])
-    if length not in (17, 25, 33) or scale not in (2, 2.25, 4):
+    auto = values["window"] == "Auto"
+    length = windows.KANDINSKY[0] if auto else int(values["window"])
+    if length not in windows.KANDINSKY or scale not in (2, 2.25, 4):
         raise ValueError("Select a valid Kandinsky VSR window and install a matching latent upscaler.")
     paths = models.get(values["model"]), vaes.get(values["vae"]), upscalers.get(int(scale))
     if not all(paths):
@@ -254,16 +274,28 @@ def kandinsky_windows(frames, values, check):
     device = mm.get_torch_device()
     if device.type != "cuda" or not torch.cuda.is_bf16_supported():
         raise ValueError("Kandinsky VSR requires CUDA with bfloat16 support.")
+    pending, tail = [], []
+    small = False
+    if auto:
+        import psutil
+
+        pending.extend(islice(frames, 1))
+        if not pending:
+            return
+        check()
+        free = _window_memory(pending[0][0].neo_cache, paths, device)
+        length = windows.choose_kandinsky(pending[0][0].image.size, scale, free, psutil.virtual_memory().available,
+                                          paths[0].stat().st_size)
+        small = free < windows.KANDINSKY_CODEC_BYTES
+        log.info("Kandinsky VSR Auto: %d frames, %d MiB free VRAM", length, free // windows.MIB)
     seed = int(values["seed"])
     params = {"Kandinsky VSR": paths[0].name, "KVAE": paths[1].name, "Latent upscaler": paths[2].name,
               "VSR mode": mode, "VSR scale": scale, "VSR seed": seed, "VSR window": length, "VSR overlap": 9,
               "VSR color correction": values["cc"], "VSR strength": values["strength"]}
-    pending, tail = [], []
     offset = 0
-    small = False
     size = None
     while True:
-        pending.extend(islice(frames, length + 1 - len(pending)))
+        pending.extend(islice(frames, max(0, length + 1 - len(pending))))
         if not pending:
             return
         batch = pending[:length]
@@ -276,10 +308,10 @@ def kandinsky_windows(frames, values, check):
 
         batch_size = len(batch)
 
-        def progress(i, total, start=offset, count=batch_size, tracker=batch[0][0].neo_progress):
+        def progress(i, total, start=offset, count=batch_size, tracker=batch[0][0].neo_progress, window=length):
             """Report tile progress for the current Kandinsky VSR window."""
             shared.state.textinfo = f"Kandinsky VSR frames {start + 1}-{start + count} ({i}/{total})"
-            tracker.window("kvsr", start, length, 9, 8, i / total)
+            tracker.window("kvsr", start, window, 9, 8, i / total)
 
         cache = batch[0][0].neo_cache
         if cache.owner != paths:
@@ -291,13 +323,17 @@ def kandinsky_windows(frames, values, check):
             restored = kvsr.restore(*args, small=small, mode=mode, cache=cache)
         except torch.cuda.OutOfMemoryError:
             if small:
-                raise
+                if not auto or len(batch) <= windows.KANDINSKY[0]:
+                    raise
+                length = max(n for n in windows.KANDINSKY if n < len(batch))
+                params["VSR window"] = length
+                log.warning("Low VRAM, retrying Kandinsky VSR with %d frames", length)
             small = True
             restored = None
         if restored is None:
             check()
             torch.cuda.empty_cache()
-            restored = kvsr.restore(*args, small=True, mode=mode, cache=cache)
+            continue
         if len(restored) != len(batch):
             raise RuntimeError(f"{shared.state.job} returned {len(restored)} frames for {len(batch)} inputs.")
         for i, previous in enumerate(tail):
@@ -318,25 +354,39 @@ def kandinsky_windows(frames, values, check):
 
 def seed_windows(frames, script, values, check):
     """Keep only the overlap and one frame of lookahead between inference calls."""
+    import torch
+    from backend import memory_management as mm
     from modules import shared
     from PIL import Image
 
-    from .panels import publish
+    from .panels import publish, target_size
 
-    length = int(values.pop("window"))
-    if length not in (5, 9, 13, 17, 21, 25, 29, 33):
+    window = values.pop("window")
+    auto = window == "Auto"
+    length = windows.SEED[0] if auto else int(window)
+    if length not in windows.SEED:
         raise ValueError("Invalid SeedVR2 video window length.")
     values.pop("native")
     mode = values.pop("mode")
     if mode not in ("Fast", "Exact"):
         raise ValueError("Invalid SeedVR2 video mode.")
-    overlap = 1 if length == 5 else 3
     panel = script.panel()
     pending = []
+    if auto:
+        pending.extend(islice(frames, 1))
+        if not pending:
+            return
+        check()
+        _, target = target_size(pending[0][0].image.size, values["scale"], values["width"], values["height"])
+        owner = (panel.suffix, values["model"], values["vae"])
+        free = _window_memory(pending[0][0].neo_cache, owner, mm.get_torch_device())
+        length = windows.choose_seed(target, mode, free)
+        log.info("SeedVR2 Auto: %d frames, %d MiB free VRAM", length, free // windows.MIB)
     tail = []
     size = None
     while True:
-        pending.extend(islice(frames, length + 1 - len(pending)))
+        overlap = 1 if length == 5 else 3
+        pending.extend(islice(frames, max(0, length + 1 - len(pending))))
         if not pending:
             return
         batch = pending[:length]
@@ -350,8 +400,20 @@ def seed_windows(frames, script, values, check):
         request.neo_seed_frames = images
         request.neo_seed_mode = mode
         request.neo_window = length, overlap
-        response = panel.postprocess_image_after_composite(None, request, **values)
+        try:
+            response = panel.postprocess_image_after_composite(None, request, **values)
+            if response is None:
+                raise VideoStopped
+        except torch.cuda.OutOfMemoryError:
+            if not auto or len(batch) <= windows.SEED[0]:
+                raise
+            length = max(n for n in windows.SEED if n < len(batch))
+            log.warning("Low VRAM, retrying SeedVR2 with %d frames", length)
+            response = None
         check()
+        if response is None:
+            torch.cuda.empty_cache()
+            continue
         restored, params = response
         params["SeedVR2 processing"] = mode
         params["SeedVR2 window"] = length
@@ -360,7 +422,7 @@ def seed_windows(frames, script, values, check):
             raise RuntimeError(f"{shared.state.job} returned {len(restored)} frames for {len(batch)} inputs.")
         for i, previous in enumerate(tail):
             # Favor the previous window at the new causal boundary.
-            alpha = i / (overlap - 1) if overlap > 1 else 0
+            alpha = i / (len(tail) - 1) if len(tail) > 1 else 0
             restored[i] = Image.blend(previous, restored[i], alpha)
         final = len(pending) <= length
         emit = len(batch) if final else length - overlap
@@ -442,14 +504,28 @@ def relay_frames(frames, runner, settings, check, worker):
 
 
 def run_video(filename, runner, settings, save_output):
-    """Run an Extras video job and publish the output file only after successful encoding."""
+    """Own the job lifecycle only for standalone Extras submissions."""
+    from modules import shared, ui_common
+
+    shared.state.begin(job="extras")
+    try:
+        last, info, target = process_video(filename, runner, settings, save_output)
+        log = ui_common.plaintext_to_html(f"Saved video: {target}") if target else ""
+        return [last], ui_common.plaintext_to_html(info), log
+    except VideoStopped:
+        return [], "", "Video processing stopped. No output saved."
+    finally:
+        shared.state.end()
+
+
+def process_video(filename, runner, settings, save_output, *, generated=False, infotext=""):
+    """Stream a clip within the current Forge job and publish only a complete file."""
     from modules import (
         devices,
         images,
         infotext_utils,
         scripts_postprocessing,
         shared,
-        ui_common,
     )
 
     source = Path(filename)
@@ -501,29 +577,25 @@ def run_video(filename, runner, settings, save_output):
             progress.update("output", index + 1)
             state.assign_current_image(pp.image)
             info = ", ".join(k if k == v else f"{k}: {infotext_utils.quote(v)}" for k, v in pp.info.items())
-            yield pp.image, info, pts
+            yield pp.image, "\n".join(filter(None, (infotext, info))), pts
 
     devices.torch_gc()
-    state.begin(job="extras")
     try:
-        log = ""
+        target = None
         if save_output:
-            folder = Path(opts.outdir_samples or opts.outdir_videos)
+            folder = source.parent if generated else Path(opts.outdir_samples or opts.outdir_videos)
             folder.mkdir(parents=True, exist_ok=True)
-            number = images.get_next_sequence_number(folder, source.stem)
-            target = folder / f"{source.stem}-{number:04}.{opts.video_container}"
+            stem = source.stem + "-imagesr" if generated else source.stem
+            number = images.get_next_sequence_number(folder, stem)
+            target = folder / f"{stem}-{number:04}.{opts.video_container}"
             with TemporaryDirectory(dir=folder) as temp:
                 partial = Path(temp) / target.name
                 last, info = stream_video(source, partial, opts, process, start)
                 if state.interrupted or state.stopping_generation or state.skipped:
                     raise VideoStopped
                 partial.rename(target)
-            log = ui_common.plaintext_to_html(f"Saved video: {target}")
         else:
             last, info = stream_video(source, None, opts, process, start)
-        return [last], ui_common.plaintext_to_html(info), log
-    except VideoStopped:
-        return [], "", "Video processing stopped. No output saved."
+        return last, info, target
     finally:
         cache.close()
-        state.end()

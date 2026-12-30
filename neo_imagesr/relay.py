@@ -63,6 +63,8 @@ def modulate(x, shift, scale):
 
 
 class Wan(CachedProjections):
+    """Predict RelayVSR keyframe latents with optional temporal attention history."""
+
     def rms(self, x, name):
         """Apply RMS normalization with the named Wan weights in the input dtype."""
         return F.rms_norm(x, (x.size(-1),), self.get(name + ".weight").to(x.dtype), 1e-6)
@@ -168,6 +170,8 @@ class Wan(CachedProjections):
 
 
 class Flash(CachedProjections):
+    """Decode image residuals using keyframe references and preceding frame features."""
+
     def _weight(self, name):
         """Transfer one Flash checkpoint tensor to the inference device in bfloat16."""
         return self.state.get_tensor(name).to(device=self.device, dtype=BF, non_blocking=True)

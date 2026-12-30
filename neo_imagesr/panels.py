@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 AMGarkin
 # SPDX-License-Identifier: AGPL-3.0-only
 
+"""Forge generation panels and shared image and video inference callbacks."""
+
 import logging
 import secrets
 from contextlib import nullcontext
@@ -178,7 +180,7 @@ def target_size(size, scale, width, height):
 
 
 class Cancelled(Exception):
-    pass
+    """Signal that Forge requested a skip or interruption during inference."""
 
 
 def check():
@@ -195,6 +197,8 @@ def progress(i, total):
 
 
 class NeoImageSR(scripts.Script):
+    """Upscale composited images and manage model reuse across a Forge batch."""
+
     suffix = "-imagesr"
 
     def title(self):
@@ -373,17 +377,19 @@ def publish(p, pp, result, params, cc, strength, keep, suffix):
 
 def seed_choices(model=None, vae=None):
     """Preserve valid choices and prefer the six-block model and full VAE."""
-    from neo_imagesr.seed_models import discover
+    from neo_imagesr.seed_models import discover, supports_video
 
     models, vaes = discover(shared.models_path)
     if model not in models:
         model = next((k for k, v in models.items() if v[1] == 6), next(iter(models), None))
     if vae not in vaes:
-        vae = next((k for k in vaes if "distill" not in k.lower()), next(iter(vaes), None))
+        vae = next((k for k in vaes if supports_video(shared.models_path, k)), next(iter(vaes), None))
     return {"choices": list(models), "value": model}, {"choices": list(vaes), "value": vae}
 
 
 class SeedVR2(NeoImageSR):
+    """Restore individual images or temporal windows with the selected SeedVR2 VAE."""
+
     suffix = "-seedvr2"
 
     def title(self):
@@ -481,6 +487,8 @@ class SeedVR2(NeoImageSR):
 
 
 class RelayVSR(NeoImageSR):
+    """Apply the selected RelayVSR model and its matching Flash decoder."""
+
     suffix = "-relayvsr"
 
     def title(self):

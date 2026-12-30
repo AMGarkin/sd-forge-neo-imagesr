@@ -77,7 +77,7 @@ def load_vae(path, device):
             use_post_quant_conv="post_quant_conv.weight" in weights,
         )
     model.load_state_dict(weights, assign=True)
-    return model.eval().to(device=device, dtype=BF)
+    return model.eval().to(device=device, dtype=BF, non_blocking=True)
 
 
 class Projections:
@@ -89,8 +89,8 @@ class Projections:
         self.keys = set(state.keys())
 
     def get(self, name):
-        """Transfer one named tensor to the inference device."""
-        return self.state.get_tensor(name).to(self.device)
+        """Queue immutable checkpoint data on the same stream as its consumer."""
+        return self.state.get_tensor(name).to(self.device, non_blocking=True)
 
     def projection(self, x, name):
         """Load the weight and optional bias for one floating-point or ConvRot projection."""
@@ -106,7 +106,7 @@ class Projections:
                 *ref._read_convrot_weight(self.state, name, weight, (weight.shape[0], x.size(-1)), marker, self.device)
             )
         else:
-            weight = weight.to(device=self.device, dtype=x.dtype)
+            weight = weight.to(device=self.device, dtype=x.dtype, non_blocking=True)
         return weight, bias
 
     def linear(self, x, name):
@@ -159,6 +159,8 @@ class WeightCache:
 
 
 class CachedProjections(Projections):
+    """Reuse checkpoint tensors and projections within the shared GPU memory budget."""
+
     def __init__(self, state, device, cache=None):
         """Initialize the checkpoint reader with an optional batch weight cache."""
         super().__init__(state, device)
@@ -178,6 +180,8 @@ class CachedProjections(Projections):
 
 
 class Transformer(CachedProjections):
+    """Run the Flash or standard Kandinsky ImageSR transformer one block at a time."""
+
     def __init__(self, state, device, factor, creativity, check):
         """Infer the transformer layout and select a calibrated timestep from the checkpoint."""
         super().__init__(state, device)
