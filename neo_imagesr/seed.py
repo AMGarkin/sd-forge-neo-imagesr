@@ -350,11 +350,11 @@ def restore(
         nonlocal tile_index
         check()
         if temporal:
-            progress(tile_index, total)
-            tile_index += 1
             tile = tile.transpose(0, 1).unsqueeze(0)
         z = vae.encode(tile).latent
         if temporal:
+            tile_index += 1
+            progress(tile_index, total)
             z = z[0].transpose(0, 1)
         return z.float() * SCALE
 

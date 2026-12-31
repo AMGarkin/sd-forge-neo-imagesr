@@ -34,7 +34,7 @@ You need Forge Neo, an NVIDIA GPU with CUDA and BF16 support, Git and internet a
 
 Enable one upscaler panel, choose the model and scale, then click **Generate**. To check the selected image encoder and decoder, expand **VAE and kernels** for ImageSR or **VAE** for SeedVR2. RelayVSR selects its decoder automatically.
 
-**Save Original Image** keeps the input to the upscaler alongside the result. Forge controls saving to disk.
+**Save Original Image** keeps the input to the upscaler alongside the result. This setting applies only to still images. The original video is always kept.
 
 ## Upscale a video
 
@@ -42,11 +42,11 @@ Enable one upscaler panel, choose the model and scale, then click **Generate**. 
 
 In **txt2img** or **img2img**, set up Wan 2.2, MiniMax H3 or LTX Video as usual. H3 and LTX each work when their respective Forge Neo extension is installed and enabled. Wan needs neither extension.
 
-1. Enable **Video Upscale** and turn on one upscaler inside it. Leave the separate image panels off. If you use H3, turn off its own upscaler to avoid scaling twice.
-2. Choose a scale. For Kandinsky VSR or native SeedVR2, start with **Fast** and leave **Frames per window** on **Auto**.
+1. Enable one upscaler directly in the generation tab. **Kandinsky ImageSR**, **SeedVR2** and **RelayVSR** share their settings between images and videos. **Kandinsky 6.0 VSR 2.0** only runs for videos. If you use H3, turn off its own upscaler to avoid scaling twice.
+2. Choose a scale. Open **Video Settings** in SeedVR2 or RelayVSR to adjust temporal processing. For Kandinsky VSR or native SeedVR2, start with **Fast** and leave **Frames per window** on **Auto**.
 3. Click **Generate**. The extension waits for the generator to save the clip, then reads that file and upscales it.
 
-Forge displays the upscaled copy and keeps the original in the same folder. The copy adds `-imagesr-0000` or the next available number to the filename. The panel processes the final MP4 or MKV returned by the generator. For a multi-clip Wan batch, this is the last clip. Still images are skipped.
+Forge displays the upscaled copy and keeps the original in the same folder. The panel processes the final MP4 or MKV returned by the generator. For a multi-clip Wan batch, this is the last clip. Still images are skipped.
 
 ### Existing video
 
@@ -57,7 +57,11 @@ Forge displays the upscaled copy and keeps the original in the same folder. The 
 
 ### Video settings and output
 
-In both **Video Upscale** and **Extras**, a window is a group of frames processed together. Larger windows reduce repeated work but need more memory.
+Both generation tabs and **Extras** append the active upscaler tags (`-imagesr`, `-seedvr2`, `-kvsr`, `-relayvsr`) in processing order and the next available sequence number, for example `clip-seedvr2-0000.mp4`.
+
+The upscaling ETA excludes generation time. Forge and the console show progress in frames. Temporal models process several frames together, so progress within a window is estimated from inference steps. If the clip length is unknown, the console counts completed frames without an ETA.
+
+In both generation tabs and **Extras**, a window is a group of frames processed together. Larger windows reduce repeated work but need more memory.
 
 | Model | Frames per window | Shared frames between windows |
 | --- | --- | --- |
@@ -106,7 +110,7 @@ Download [FLUX.1 ae.safetensors](https://huggingface.co/black-forest-labs/FLUX.1
 
 ### Kandinsky 6.0 VSR 2.0
 
-This video-only panel is available in **Video Upscale** and **Extras → Single Video**. For 2× or 2.25×, download the **first three files**. For 4×, use the first two files and the 4× latent upscaler. Install both latent upscalers to enable every scale.
+This video-only panel is available in **txt2img**, **img2img** and **Extras → Single Video**. For 2× or 2.25×, download the **first three files**. For 4×, use the first two files and the 4× latent upscaler. Install both latent upscalers to enable every scale.
 
 | Download | Forge folder | Required for |
 | --- | --- | --- |
@@ -129,7 +133,7 @@ Download the [full ema_vae_fp16.safetensors](https://huggingface.co/lvladikov/Se
 
 For still images and independent video frames, the extension automatically [combines the temporal weights](https://huggingface.co/lvladikov/SeedVR2-1.4B#if-you-only-ever-upscale-still-images-a-free-%E2%89%884%C3%97-speedup-in-the-vae) of eligible SeedVR2 VAE layers into 2D filters. The filters are reused while the VAE is loaded. Rounding can cause small pixel differences. Native video keeps the original 3D layers.
 
-The [distilled VAE](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/ema_vae_distill_fp16.safetensors) works for still images and independent frames only. Selecting it automatically turns off **Native SeedVR2 video** and disables the window and mode controls. To resume temporal processing, select the full VAE and turn native video back on.
+The [distilled VAE](https://huggingface.co/lvladikov/SeedVR2-1.4B/resolve/main/ema_vae_distill_fp16.safetensors) works for still images and independent frames only. Selecting it automatically turns off **Native SeedVR2 video** and disables the window and mode controls. Selecting the full VAE turns native video back on automatically. You can still uncheck it to process frames independently.
 
 For native video, **Fast** uses less overlap between VAE tiles and lets cuDNN handle spatial padding in compatible 3D convolutions. Each optimized convolution retains its two previous inputs and retries with the original implementation if GPU memory runs out. Choose **Exact** for the original VAE computation and tile overlap.
 

@@ -3,11 +3,11 @@
 
 """Upscale the final clip published by Wan or an optional video exporter."""
 
+import time
+from copy import copy
 from pathlib import Path
 
-import gradio as gr
 from modules import scripts, scripts_postprocessing, shared
-from modules.ui_components import InputAccordion
 
 from neo_imagesr import extras, video
 
@@ -23,61 +23,61 @@ class VideoRunner(scripts_postprocessing.ScriptPostprocessingRunner):
 class VideoUpscale(scripts.Script):
     """Process the final video after Forge or an optional exporter has saved it."""
 
-    sorting_priority = 20
+    # Keep the export callback registered even without Kandinsky VSR weights.
+    create_group = False
 
     def title(self):
-        """Return the name displayed in both generation tabs."""
-        return "Video Upscale"
+        """Identify the only upscaler that has no still-image panel."""
+        return extras.KandinskyVSRExtras.name
 
     def show(self, is_img2img):
-        """Show the panel when at least one supported transformer is installed."""
-        from neo_imagesr.kvsr import discover
-
-        return scripts.AlwaysVisible if (
-            discover(shared.models_path)[0]
-            or any(cls.panel().show(is_img2img) for cls in
-                   (extras.ImageSRExtras, extras.SeedVR2Extras, extras.RelayVSRExtras))
-        ) else None
+        """Run after video exporters on both generation tabs."""
+        return scripts.AlwaysVisible
 
     def ui(self, is_img2img):
-        """Build generation controls with argument offsets local to the video runner."""
-        self.runner = VideoRunner()
-        self.runner.scripts = []
-        inputs = []
-        with InputAccordion(False, label=self.title()) as enabled:
-            gr.Markdown("Enable one upscaler below. The original clip is kept alongside the upscaled copy.")
-            for cls in (extras.KandinskyVSRExtras, extras.SeedVR2Extras, extras.RelayVSRExtras, extras.ImageSRExtras):
-                op = cls()
-                op.generation = True
-                op.filename = __file__
-                self.runner.create_script_ui(op, inputs)
-                if op.controls:
-                    if "seed" in op.controls:
-                        op.controls["seed"].label = "Seed (-1 = generation seed)"
-                    self.runner.scripts.append(op)
-        return [enabled, *inputs]
+        """Render only Kandinsky VSR here. Other models own their shared controls."""
+        self.video_op = extras.KandinskyVSRExtras()
+        self.video_op.generation = True
+        self.video_op.controls = self.video_op.ui()
+        return list(self.video_op.controls.values()) or None
 
-    def postprocess(self, p, processed, enabled=False, *args):
+    def postprocess(self, p, processed, *args):
         """Publish a completed copy while preserving the original clip and Forge job state."""
         path = getattr(processed, "video_path", None)
-        if not enabled or not path or Path(path).suffix.lower() not in {".mp4", ".mkv"}:
+        if not path or Path(path).suffix.lower() not in {".mp4", ".mkv"}:
             return
         state = shared.state
         if state.interrupted or state.skipped or state.stopping_generation:
             return
-        settings = video.video_settings(self.runner, args, generation_seed=processed.seed)
-        if settings is None:
-            processed.comments += "Video Upscale skipped. Enable an upscaler in the panel.\n"
+        runner = VideoRunner()
+        runner.scripts = []
+        # Reuse Forge's argument offsets. Panel order can differ between tabs.
+        for panel in p.scripts.alwayson_scripts:
+            op = getattr(panel, "video_op", None)
+            if not isinstance(op, (extras.ImageSRExtras, extras.KandinskyVSRExtras)) or not op.controls:
+                continue
+            if panel.args_to > len(p.script_args) or not p.script_args[panel.args_from]:
+                continue
+            op = copy(op)
+            op.args_from, op.args_to = panel.args_from, panel.args_to
+            runner.scripts.append(op)
+        if not runner.scripts:
             return
+        runner.scripts.sort(key=lambda op: op.order)
+        settings = video.video_settings(runner, p.script_args, generation_seed=processed.seed)
 
         # Forge still owns the generation job, including its cancellation flags.
         fields = ("job", "job_no", "job_count", "sampling_steps", "sampling_step", "textinfo",
-                  "current_image_sampling_step")
+                  "current_image_sampling_step", "time_start")
         previous = {key: getattr(state, key) for key in fields}
         try:
-            state.job = self.title()
+            state.job_count = -1
             state.job_no = 0
-            _, _, target = video.process_video(path, self.runner, settings, True, generated=True,
+            state.sampling_steps = state.sampling_step = 0
+            state.time_start = time.time()
+            state.job = "Video Upscale"
+            state.textinfo = None
+            _, _, target = video.process_video(path, runner, settings, True, generated=True,
                                                infotext=processed.info)
             processed.video_path = str(target)
             processed.comments += f"Original video saved to {path}\nUpscaled video saved to {target}\n"

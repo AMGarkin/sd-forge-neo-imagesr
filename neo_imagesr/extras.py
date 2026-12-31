@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: 2026 AMGarkin
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Forge Extras adapters for images, batches and video."""
+"""Shared upscaler panels for Forge generation tabs and Extras."""
+
+from contextlib import nullcontext
 
 import gradio as gr
 from gradio.context import get_blocks_context
@@ -40,29 +42,27 @@ class ImageSRExtras(ScriptPostprocessing):
 
     def ui(self):
         """Build the panel and switch between video controls and the original-image option."""
-        if not self.panel().show(False):
-            return {}
         if not self.generation:
+            if not self.panel().show(False):
+                return {}
             install_video_handler()
         with InputAccordion(False, label=self.name) as enabled:
             controls = self.build_controls()
-        if self.generation:
-            controls["keep"].visible = False
-        else:
+        if not self.generation:
             if "native" in controls:
                 bind_video_visibility(getattr(self, "video_options", controls["native"]))
             bind_video_visibility(controls["keep"], video=False)
         return {"enabled": enabled, **controls}
 
     def build_controls(self):
-        """Build the Extras controls for Kandinsky ImageSR or SeedVR2."""
+        """Preserve the positional control order expected by each Forge callback."""
         labels = (
             ("Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults)
             if self.kandinsky
             else ("SeedVR2 model", "SeedVR2 VAE", seed_choices)
         )
         model, vae, scale, detail, width, height, kernels, cc, keep, strength = panel_controls(
-            *labels, kandinsky=self.kandinsky, extras=True
+            *labels, kandinsky=self.kandinsky, extras=not self.generation
         )
         controls = {
             "model": model,
@@ -71,11 +71,12 @@ class ImageSRExtras(ScriptPostprocessing):
             "creativity" if self.kandinsky else "seed": detail,
             "width": width,
             "height": height,
-            "cc": cc,
-            "keep": keep,
-            "strength": strength,
         }
-        if self.kandinsky:
+        # Preserve the existing positional arguments in both Forge APIs.
+        if self.kandinsky and self.generation:
+            controls["kernels"] = kernels
+        controls.update(cc=cc, keep=keep, strength=strength)
+        if self.kandinsky and not self.generation:
             controls["kernels"] = kernels
         return controls
 
@@ -106,6 +107,8 @@ class KandinskyVSRExtras(ScriptPostprocessing):
             install_video_handler()
         scales = [s for s in ("2", "2.25", "4") if int(float(s)) in upscalers]
         with gr.Column(visible=self.generation) as group, InputAccordion(False, label=self.name) as enabled:
+            if self.generation:
+                gr.Markdown("Video only. The original clip is kept alongside the upscaled copy.")
             model = gr.Dropdown(choices=list(models), value=next(iter(models)), label="Kandinsky VSR model")
             vae = gr.Dropdown(choices=list(vaes), value=next(iter(vaes), None), label="Kandinsky KVAE 3D")
             if not vaes or not scales:
@@ -122,7 +125,7 @@ class KandinskyVSRExtras(ScriptPostprocessing):
                 with gr.Column(min_width=260):
                     mode = gr.Radio(["Fast", "Exact"], value="Fast", label="Kandinsky VSR mode",
                                     info="Fast uses larger decoder tiles and fused kernels when available.")
-                    seed = seed_control(True)
+                    seed = seed_control(not self.generation)
                 with gr.Column(min_width=230):
                     cc, strength = color_controls()
         if not self.generation:
@@ -153,17 +156,22 @@ class SeedVR2Extras(ImageSRExtras):
 
         return supports_video(shared.models_path, vae)
 
-    def update_video_options(self, vae, native):
-        """A full decoder unlocks native mode without overriding a manual opt-out."""
+    def update_video_options(self, vae):
+        """Enable native video by default whenever a full VAE is selected."""
         supported = self.supports_video(vae)
-        enabled = supported and native
-        return (gr.update(value=enabled, interactive=supported),
-                gr.update(interactive=enabled), gr.update(interactive=enabled))
+        return (gr.update(value=supported, interactive=supported),
+                gr.update(interactive=supported), gr.update(interactive=supported))
 
     def build_controls(self):
         """Add native video mode, temporal window size and processing mode to the SeedVR2 controls."""
         controls = super().build_controls()
         supported = self.supports_video(controls["vae"].value)
+        with gr.Accordion("Video Settings", open=False) if self.generation else nullcontext():
+            self.add_video_options(controls, supported)
+        return controls
+
+    def add_video_options(self, controls, supported):
+        """Keep temporal controls together in generation and show them only for clips in Extras."""
         with gr.Row(visible=self.generation) as self.video_options:
             with gr.Column(min_width=260):
                 controls["native"] = gr.Checkbox(
@@ -181,14 +189,13 @@ class SeedVR2Extras(ImageSRExtras):
                 )
         controls["mode"] = mode
         controls["vae"].change(
-            self.update_video_options, inputs=[controls["vae"], controls["native"]],
+            self.update_video_options, inputs=[controls["vae"]],
             outputs=[controls["native"], controls["window"], mode], queue=False,
         )
         controls["native"].change(
             lambda enabled: (gr.update(interactive=enabled), gr.update(interactive=enabled)),
             inputs=[controls["native"]], outputs=[controls["window"], controls["mode"]], queue=False,
         )
-        return controls
 
 
 class RelayVSRExtras(ImageSRExtras):
@@ -199,10 +206,11 @@ class RelayVSRExtras(ImageSRExtras):
     panel = RelayVSR
 
     def build_controls(self):
-        """Reuse the RelayVSR panel controls with Extras seed handling."""
-        controls = self.panel().controls(extras=True)
-        controls["native"] = gr.Checkbox(
-            True, visible=self.generation, label="Native RelayVSR video",
-            info="Use neighboring frames for temporal consistency. Disable for independent frames.",
-        )
+        """Add the temporal switch to the shared RelayVSR controls."""
+        controls = self.panel().controls(extras=not self.generation)
+        with gr.Accordion("Video Settings", open=False) if self.generation else nullcontext():
+            controls["native"] = gr.Checkbox(
+                True, visible=self.generation, label="Native RelayVSR video",
+                info="Use neighboring frames for temporal consistency. Disable for independent frames.",
+            )
         return controls

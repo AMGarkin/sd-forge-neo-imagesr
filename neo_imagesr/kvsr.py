@@ -148,7 +148,7 @@ def tile_grid(height, width, side):
     return tuple(tile_positions(n, side, side * 3 // 4) for n in (height, width))
 
 
-def spatial_pass(source, side, scale, run, check, advance):
+def spatial_pass(source, side, scale, run, check):
     """Blend overlapping KVAE tiles on the CPU. Input and output use TCHW."""
     from .tiling import boundary_aware_window
 
@@ -160,7 +160,6 @@ def spatial_pass(source, side, scale, run, check, advance):
         for x in xs:
             check()
             tile = run(source[..., y:y+th, x:x+tw]).cpu()
-            advance()
             if len(xs) == len(ys) == 1:
                 return tile
             if acc is None:
@@ -186,10 +185,11 @@ def encode(codec, video, device, check, side, advance):
         for z in codec.encode_segments((c.to(device).float() / 128 - 1).to(BF) for c in chunks):
             check()
             parts.append(z[0].transpose(0, 1).float().cpu())
+            advance(1 / len(chunks))
         return torch.cat(parts)
 
     with staged(codec.encoder, device):
-        return spatial_pass(video, side, 1 / 16, run, check, advance)
+        return spatial_pass(video, side, 1 / 16, run, check)
 
 
 def decode(codec, scaling, latent, device, check, side, advance):
@@ -210,10 +210,11 @@ def decode(codec, scaling, latent, device, check, side, advance):
             check()
             out = codec.decoder.forward_fast(chunk, cache, i == 0)
             parts.append(to_uint8(out[0].transpose(0, 1)).cpu())
+            advance(1 / z.shape[2])
         return torch.cat(parts)
 
     with staged(norms, device):
-        return spatial_pass(latent.permute(0, 3, 1, 2), side, 16, run, check, advance)
+        return spatial_pass(latent.permute(0, 3, 1, 2), side, 16, run, check)
 
 
 @torch.inference_mode()
@@ -275,9 +276,9 @@ def restore(images, paths, scale, seed, offset, device, check, report, small=Fal
         for i, tile in enumerate(starts):
             check()
             start = sampler.degraded_start(tile, seed + i, sr["lq_noise_scale"], sr["lq_noise_type"], first_frame=offset // 4)
-            out = sampler.sample_piflow(dit, start.to(device), settings, BF, {"check": check}, kernels=kernels)
+            out = sampler.sample_piflow(dit, start.to(device), settings, BF, {"check": check},
+                                        callback=lambda: advance(2 / settings["nfe"]), kernels=kernels)
             results.append(out.cpu())
-            advance(2)
     del dit, starts, out
     if small:
         torch.cuda.empty_cache()

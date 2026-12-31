@@ -12,7 +12,6 @@ from pathlib import Path
 import gradio as gr
 import torch
 from modules import scripts, shared, ui_common
-from modules.ui_components import InputAccordion
 from PIL import Image, ImageOps
 
 from .cache import image_cache
@@ -209,31 +208,48 @@ class NeoImageSR(scripts.Script):
         """Show the panel in either generation tab only when ImageSR weights exist."""
         return scripts.AlwaysVisible if imagesr_models() else None
 
+    def generation_controls(self, operation):
+        """Bind one set of Forge inputs to the image callback and the final clip runner."""
+        self.video_op = operation
+        operation.generation = True
+        operation.controls = operation.ui()
+        return operation.controls
+
     def ui(self, *args, **kwargs):
         """Build the controls and register their PNG metadata mappings."""
-        with InputAccordion(False, label=self.title()) as enabled:
-            model, vae, scale, creativity, width, height, kernels, cc, keep, strength = panel_controls(
-                "Kandinsky ImageSR 2.0", "FLUX.1 VAE", defaults, kandinsky=True
-            )
+        from .extras import ImageSRExtras
+
+        controls = self.generation_controls(ImageSRExtras())
         self.infotext_fields = [
-            (enabled, lambda d: "ImageSR model" in d),
-            (model, "ImageSR model"),
-            (vae, "ImageSR VAE"),
-            (scale, lambda d: str(d.get("ImageSR scale", 2))),
-            (width, "ImageSR width"),
-            (height, "ImageSR height"),
-            (kernels, "ImageSR kernels"),
-            (creativity, "ImageSR creativity"),
-            (cc, lambda d: method_name(d.get("ImageSR color", DEFAULT_METHOD))),
-            (strength, lambda d: color_strength(d, "ImageSR color")),
+            (controls["enabled"], lambda d: "ImageSR model" in d),
+            (controls["model"], "ImageSR model"),
+            (controls["vae"], "ImageSR VAE"),
+            (controls["scale"], lambda d: str(d.get("ImageSR scale", 2))),
+            (controls["width"], "ImageSR width"),
+            (controls["height"], "ImageSR height"),
+            (controls["kernels"], "ImageSR kernels"),
+            (controls["creativity"], "ImageSR creativity"),
+            (controls["cc"], lambda d: method_name(d.get("ImageSR color", DEFAULT_METHOD))),
+            (controls["strength"], lambda d: color_strength(d, "ImageSR color")),
         ]
-        return [enabled, model, vae, scale, creativity, width, height, kernels, cc, keep, strength]
+        return list(controls.values())
 
     def postprocess_image_after_composite(self, p, pp, enabled, model, *args, **kwargs):
-        """Share resources within a batch, and retry a failed allocation once without them."""
+        """Skip frames awaiting video export and retry image upscaling without cached weights on OOM."""
         if not enabled:
             return
+        from backend import args as forge_args
         from backend import memory_management as mm
+
+        if p is not None:
+            # Wan also runs image callbacks for every frame before exporting the clip.
+            if any(getattr(getattr(p, key, None), "output", None) == "Video" for key in ("h3_request", "ltx_request")):
+                return
+            if p.batch_size > 1 and forge_args.dynamic_args.wan and getattr(p.sd_model, "is_wan", False):
+                return
+            if hasattr(self, "video_op") and "native" in self.video_op.controls:
+                keys = list(self.video_op.controls)
+                args = args[:keys.index("native") - 2]  # enabled and model are explicit arguments
 
         state = shared.state
         old = state.textinfo, state.sampling_steps, state.sampling_step
@@ -404,22 +420,21 @@ class SeedVR2(NeoImageSR):
 
     def ui(self, *args, **kwargs):
         """Build independent SeedVR2 controls and PNG parameter bindings."""
-        with InputAccordion(False, label=self.title()) as enabled:
-            model, vae, scale, seed, width, height, _, cc, keep, strength = panel_controls(
-                "SeedVR2 model", "SeedVR2 VAE", seed_choices, kandinsky=False
-            )
+        from .extras import SeedVR2Extras
+
+        controls = self.generation_controls(SeedVR2Extras())
         self.infotext_fields = [
-            (enabled, lambda d: "SeedVR2 model" in d),
-            (model, "SeedVR2 model"),
-            (vae, "SeedVR2 VAE"),
-            (scale, lambda d: str(d.get("SeedVR2 scale", 2))),
-            (seed, "SeedVR2 seed"),
-            (width, "SeedVR2 width"),
-            (height, "SeedVR2 height"),
-            (cc, lambda d: method_name(d.get("SeedVR2 color", DEFAULT_METHOD))),
-            (strength, lambda d: color_strength(d, "SeedVR2 color")),
+            (controls["enabled"], lambda d: "SeedVR2 model" in d),
+            (controls["model"], "SeedVR2 model"),
+            (controls["vae"], "SeedVR2 VAE"),
+            (controls["scale"], lambda d: str(d.get("SeedVR2 scale", 2))),
+            (controls["seed"], "SeedVR2 seed"),
+            (controls["width"], "SeedVR2 width"),
+            (controls["height"], "SeedVR2 height"),
+            (controls["cc"], lambda d: method_name(d.get("SeedVR2 color", DEFAULT_METHOD))),
+            (controls["strength"], lambda d: color_strength(d, "SeedVR2 color")),
         ]
-        return [enabled, model, vae, scale, seed, width, height, cc, keep, strength]
+        return list(controls.values())
 
     def _upscale(
         self, p, pp, cache, model, vae, scale, seed, width, height, cc, keep, strength=100
@@ -531,17 +546,18 @@ class RelayVSR(NeoImageSR):
 
     def ui(self, *args, **kwargs):
         """Create the RelayVSR accordion and map its controls to infotext fields."""
-        with InputAccordion(False, label=self.title()) as enabled:
-            controls = self.controls()
+        from .extras import RelayVSRExtras
+
+        controls = self.generation_controls(RelayVSRExtras())
         self.infotext_fields = [
-            (enabled, lambda d: "RelayVSR model" in d),
+            (controls["enabled"], lambda d: "RelayVSR model" in d),
             (controls["model"], "RelayVSR model"),
             (controls["seed"], "RelayVSR seed"),
             (controls["detail"], lambda d: float(d.get("RelayVSR detail strength", 1.0))),
             (controls["cc"], lambda d: method_name(d.get("RelayVSR color", DEFAULT_METHOD))),
             (controls["strength"], lambda d: color_strength(d, "RelayVSR color")),
         ]
-        return [enabled, *controls.values()]
+        return list(controls.values())
 
     def _upscale(
         self, p, pp, cache, model, seed, cc, keep, strength=DEFAULT_STRENGTH, detail=1.0

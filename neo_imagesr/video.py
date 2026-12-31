@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import av
+from tqdm import tqdm
 
 from . import windows
 from .cache import ModelCache
@@ -22,19 +23,29 @@ log = logging.getLogger(__name__)
 
 
 class VideoProgress:
-    """Map each active pass onto the clip timeline used by Forge's ETA."""
+    """Share one frame estimate between Forge's ETA and the console progress bar."""
+
     def __init__(self, state, total, passes):
         """Initialize Forge progress counters for all active passes over a clip."""
         self.state = state
         self.total = total
         self.passes = passes
         self.done = {}
-        state.job_count = total or -1
+        self.console = tqdm(desc="Processing Video", total=total or None, unit="frame", smoothing=0, miniters=1)
+        state.job_no = 0
         state.sampling_steps, state.sampling_step = 1000, 0
+        state.job_count = total or -1
 
     def update(self, key, frames):
         """Combine per-pass inference and output progress without counting retries twice."""
+        if key == "output" and self.total and frames > self.total:
+            # A duration-based estimate can run out before the decoder does.
+            self.total = 0
+            self.console.total = None
+            self.state.job_count = -1
         if not self.total:
+            if key == "output":
+                self.console.update(frames - self.console.n)
             return
         # Retries, repeated step numbers and overlapped windows cannot undo work.
         self.done[key] = max(self.done.get(key, 0), min(frames, self.total))
@@ -46,25 +57,36 @@ class VideoProgress:
             return
         self.state.sampling_steps = 1000
         self.state.job_no, self.state.sampling_step = divmod(round(position * 1000), 1000)
+        # Temporal models emit frames in bursts. Show the same estimate as Forge.
+        if self.state.job_no > self.console.n:
+            self.console.update(self.state.job_no - self.console.n)
+
+    def finish(self, count):
+        """Replace an absent or inaccurate duration estimate with the final frame count."""
+        self.console.total = self.console.n = count
+        self.state.job_count = self.state.job_no = count
+        self.state.sampling_step = 0
 
     def window(self, key, start, length, overlap, alignment, fraction):
         """Estimate processed frames from window overlap and the padded final window."""
-        if not self.total:
+        if start >= self.total:
             return
         stride = length - overlap
-        last = max(0, (self.total - length + stride - 1) // stride)
-        tail = self.total - last * stride
+        # Auto can shrink the window mid-clip, leaving start off the new grid.
+        remaining = self.total - start
+        full = max(0, (remaining - length + stride - 1) // stride)
+        tail = remaining - full * stride
         padded = 1 + ((tail - 1 + alignment - 1) // alignment) * alignment
         if alignment == 8:
             padded = max(9, padded)
-        index = start // stride
-        work = index * length + fraction * (length if index < last else padded)
-        self.update(key, self.total * work / (last * length + padded))
+        previous = start * length / stride
+        work = previous + fraction * (length if full else padded)
+        self.update(key, self.total * work / (previous + full * length + padded))
 
     def relay(self, index, sequence, step):
-        # Wan runs on the endpoints, Flash on every frame. Approximate a
-        # keyframe as six Flash passes; position advances before conditioning.
         """Weight Wan keyframe preparation separately from per-frame Flash decoding."""
+        # Wan runs on the endpoints, Flash on every frame. Approximate a
+        # keyframe as six Flash passes. Position advances before conditioning.
         keys = 1 + (self.total - 1 + sequence.interval - 1) // sequence.interval
         wan = sequence.position + (step / 30 if step < 30 else 0)
         flash = index + max(0, (step - 30) / 10)
@@ -309,8 +331,8 @@ def kandinsky_windows(frames, values, check):
         batch_size = len(batch)
 
         def progress(i, total, start=offset, count=batch_size, tracker=batch[0][0].neo_progress, window=length):
-            """Report tile progress for the current Kandinsky VSR window."""
-            shared.state.textinfo = f"Kandinsky VSR frames {start + 1}-{start + count} ({i}/{total})"
+            """Report KVAE segments and sampling steps within the current window."""
+            shared.state.textinfo = f"Kandinsky VSR frames {start + 1}-{start + count} ({i / total:.0%})"
             tracker.window("kvsr", start, window, 9, 8, i / total)
 
         cache = batch[0][0].neo_cache
@@ -537,17 +559,18 @@ def process_video(filename, runner, settings, save_output, *, generated=False, i
 
     from .extras import ImageSRExtras, KandinskyVSRExtras
 
-    passes = sum(
-        1 for script in runner.scripts_in_preferred_order()
+    suffixes = [
+        script.panel.suffix if isinstance(script, ImageSRExtras) else "-kvsr"
+        for script in runner.scripts_in_preferred_order()
         if isinstance(script, (ImageSRExtras, KandinskyVSRExtras)) and script.controls
         and settings[script.args_from + list(script.controls).index("enabled")]
-    )
+    ]
     progress = None
 
     def start(total):
         """Initialize clip progress once the demuxer has estimated the frame count."""
         nonlocal progress
-        progress = VideoProgress(state, total, max(1, passes))
+        progress = VideoProgress(state, total, max(1, len(suffixes)))
 
     def check():
         """Stop the entire video job when Forge receives a cancellation or skip request."""
@@ -568,16 +591,19 @@ def process_video(filename, runner, settings, save_output, *, generated=False, i
     def process(frames):
         """Run the remaining Extras operations and yield frames with metadata and timestamps."""
         jobs = video_jobs(inputs(frames), runner, settings, check)
-        for index, (pp, pts, operations) in enumerate(jobs):
+        count = 0
+        for count, (pp, pts, operations) in enumerate(jobs, start=1):
             check()
             state.current_image_sampling_step = 0
-            state.textinfo = f"Frame {index + 1}"
+            state.textinfo = f"Frame {count}"
             operations.run(pp, settings)
             check()
-            progress.update("output", index + 1)
+            progress.update("output", count)
             state.assign_current_image(pp.image)
             info = ", ".join(k if k == v else f"{k}: {infotext_utils.quote(v)}" for k, v in pp.info.items())
             yield pp.image, "\n".join(filter(None, (infotext, info))), pts
+        if count:
+            progress.finish(count)
 
     devices.torch_gc()
     try:
@@ -585,7 +611,7 @@ def process_video(filename, runner, settings, save_output, *, generated=False, i
         if save_output:
             folder = source.parent if generated else Path(opts.outdir_samples or opts.outdir_videos)
             folder.mkdir(parents=True, exist_ok=True)
-            stem = source.stem + "-imagesr" if generated else source.stem
+            stem = source.stem + "".join(suffixes)
             number = images.get_next_sequence_number(folder, stem)
             target = folder / f"{stem}-{number:04}.{opts.video_container}"
             with TemporaryDirectory(dir=folder) as temp:
@@ -598,4 +624,6 @@ def process_video(filename, runner, settings, save_output, *, generated=False, i
             last, info = stream_video(source, None, opts, process, start)
         return last, info, target
     finally:
+        if progress is not None:
+            progress.console.close()
         cache.close()
