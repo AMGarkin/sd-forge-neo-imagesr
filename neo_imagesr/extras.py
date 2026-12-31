@@ -106,7 +106,9 @@ class KandinskyVSRExtras(ScriptPostprocessing):
         if not self.generation:
             install_video_handler()
         scales = [s for s in ("2", "2.25", "4") if int(float(s)) in upscalers]
-        with gr.Column(visible=self.generation) as group, InputAccordion(False, label=self.name) as enabled:
+        # Match Forge's script group for tab extensions, but only when weights exist.
+        container = gr.Group() if self.generation else gr.Column(visible=False)
+        with container as group, InputAccordion(False, label=self.name) as enabled:
             if self.generation:
                 gr.Markdown("Video only. The original clip is kept alongside the upscaled copy.")
             model = gr.Dropdown(choices=list(models), value=next(iter(models)), label="Kandinsky VSR model")
